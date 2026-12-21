@@ -377,6 +377,13 @@ boolean WiFiManager::autoConnect(char const *apName, char const *apPassword) {
         DEBUG_WM(WM_DEBUG_VERBOSE, F("Trying saved network:"), ssid);
         #endif
         connected = (connectWifi(ssid, pass) == WL_CONNECTED);
+        if (connected && i > 0) {
+          // Prune earlier failing APs so future boots connect directly to the working AP.
+          _storage.clearCredentials();
+          _storage.saveCredentials(ssid, pass);
+          _defaultssid = ssid;
+          _defaultpass = pass;
+        }
       }
     }
 
@@ -913,6 +920,12 @@ uint8_t WiFiManager::processConfigPortal(){
         // attempt sta connection to submitted _ssid, _pass
         uint8_t res = connectWifi(_ssid, _pass, _connectonsave) == WL_CONNECTED;
         if (res || (!_connectonsave)) {
+          if (_storageReady && _ssid != "") {
+            _storage.clearCredentials();
+            _storage.saveCredentials(_ssid, _pass);
+            _defaultssid = _ssid;
+            _defaultpass = _pass;
+          }
           #ifdef WM_DEBUG_LEVEL
           if(!_connectonsave){
             DEBUG_WM(F("SAVED with no connect to new AP"));
@@ -1141,6 +1154,7 @@ bool WiFiManager::wifiConnectNew(String ssid, String pass,bool connect){
   DEBUG_WM(WM_DEBUG_DEV,F("Using Password:"),"***");
   #endif
   WiFi_enableSTA(true,storeSTAmode); // storeSTAmode will also toggle STA on in default opmode (persistent) if true (default)
+  WiFi.persistent(false);
   ret = WiFi.begin(ssid.c_str(), pass.c_str(), 0, NULL, connect);
   #ifdef WM_DEBUG_LEVEL
   if(!ret) DEBUG_WM(WM_DEBUG_ERROR,F("[ERROR] wifi begin failed"));
@@ -1895,9 +1909,7 @@ void WiFiManager::handleWifiSave() {
     _presavewificallback();  // @CALLBACK
   }
 
-  if (_storageReady && _ssid != "") {
-    _storage.saveCredentials(_ssid, _pass);
-  }
+  // Credentials are only persisted after connectWifi() succeeds in processConfigPortal().
 
   if(_paramsInWifi) doParamSave();
 
@@ -3400,7 +3412,7 @@ void WiFiManager::debugSoftAPConfig(){
     DEBUG_WM(F("SoftAP Configuration"));
     DEBUG_WM(FPSTR(D_HR));
     DEBUG_WM(F("ssid:            "),(char *) config.ssid);
-    DEBUG_WM(F("password:        "),(char *) config.password);
+    DEBUG_WM(F("password:        "), config.password[0] ? "***" : "(none)");
     DEBUG_WM(F("ssid_len:        "),config.ssid_len);
     DEBUG_WM(F("channel:         "),config.channel);
     DEBUG_WM(F("authmode:        "),config.authmode);
