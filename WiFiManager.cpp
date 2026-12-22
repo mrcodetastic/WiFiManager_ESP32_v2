@@ -662,13 +662,19 @@ void WiFiManager::setupHTTPServer(){
   server->on(WM_G(R_updatedone), HTTP_POST, std::bind(&WiFiManager::handleUpdateDone, this), std::bind(&WiFiManager::handleUpdating, this));
 
   // Common captive portal probe endpoints. These are intentionally
-  // unauthenticated so that OS connectivity checks still trigger the portal.
+  // unauthenticated so that OS connectivity checks still trigger the portal
+  // popup (iOS/macOS CNA, Android, Windows NCSI, Firefox, Linux).
   server->on("/generate_204", std::bind(&WiFiManager::handleProbe, this));
+  server->on("/gen_204", std::bind(&WiFiManager::handleProbe, this));
   server->on("/hotspot-detect.html", std::bind(&WiFiManager::handleProbe, this));
+  server->on("/library/test/success.html", std::bind(&WiFiManager::handleProbe, this));
   server->on("/ncsi.txt", std::bind(&WiFiManager::handleProbe, this));
+  server->on("/connecttest.txt", std::bind(&WiFiManager::handleProbe, this));
+  server->on("/redirect", std::bind(&WiFiManager::handleProbe, this));
   server->on("/connectivitycheck.gstatic.com/generate_204", std::bind(&WiFiManager::handleProbe, this));
   server->on("/canonical.html", std::bind(&WiFiManager::handleProbe, this));
   server->on("/success.txt", std::bind(&WiFiManager::handleProbe, this));
+  server->on("/check_network_status.txt", std::bind(&WiFiManager::handleProbe, this));
 
   server->begin(); // Web server start
   #ifdef WM_DEBUG_LEVEL
@@ -1365,8 +1371,18 @@ void WiFiManager::handleProbe() {
   if (_httpPort != 80) {
     portal += ":" + String(_httpPort);
   }
+  portal += "/";
+  server->sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
+  server->sendHeader(F("Pragma"), F("no-cache"));
+  server->sendHeader(F("Expires"), F("-1"));
+  server->sendHeader(F("Connection"), F("close"));
   server->sendHeader(F("Location"), portal, true);
-  server->send(302, FPSTR(HTTP_HEAD_CT2), "");
+  String body = F("<!doctype html><html><head><meta http-equiv=\"refresh\" content=\"0;url=");
+  body += portal;
+  body += F("\"></head><body>Redirecting to <a href=\"");
+  body += portal;
+  body += F("\">captive portal</a>...</body></html>");
+  server->send(302, FPSTR(HTTP_HEAD_CT), body);
 }
 
 void WiFiManager::handleRoot() {
@@ -2424,9 +2440,18 @@ boolean WiFiManager::captivePortal() {
     DEBUG_WM(WM_DEBUG_VERBOSE,F("<- Request redirected to captive portal"));
     DEBUG_WM(WM_DEBUG_DEV,"serverLoc " + serverLoc);
     #endif
-    server->sendHeader(F("Location"), (String)F("http://") + serverLoc, true); // @HTTPHEAD send redirect
-    server->send ( 302, FPSTR(HTTP_HEAD_CT2), ""); // Empty content inhibits Content-length header so we have to close the socket ourselves.
-    server->client().stop(); // Stop is needed because we sent no content length
+    String portal = String(F("http://")) + serverLoc + "/";
+    server->sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
+    server->sendHeader(F("Pragma"), F("no-cache"));
+    server->sendHeader(F("Expires"), F("-1"));
+    server->sendHeader(F("Connection"), F("close"));
+    server->sendHeader(F("Location"), portal, true); // @HTTPHEAD send redirect
+    String body = F("<!doctype html><html><head><meta http-equiv=\"refresh\" content=\"0;url=");
+    body += portal;
+    body += F("\"></head><body>Redirecting to <a href=\"");
+    body += portal;
+    body += F("\">captive portal</a>...</body></html>");
+    server->send(302, FPSTR(HTTP_HEAD_CT), body);
     return true;
   }
   return false;
