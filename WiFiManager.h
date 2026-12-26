@@ -21,6 +21,7 @@
 #if defined(ESP32)
 
 #include <algorithm>
+#include <atomic>
 #include <vector>
 
 // #define WM_MDNS            // includes MDNS, also set MDNS with sethostname
@@ -30,34 +31,20 @@
 // #define WM_JSTEST                      // build flag for enabling js xhr tests
 // #define WIFI_MANAGER_OVERRIDE_STRINGS // build flag for using own strings include
 
-// #ifdef CONFIG_IDF_TARGET_ESP32S2
-// #warning ESP32S2
-// #endif
-
-// #ifdef CONFIG_IDF_TARGET_ESP32C3
-// #warning ESP32C3
-// #endif
-
-// #ifdef CONFIG_IDF_TARGET_ESP32S3
-// #warning ESP32S3
-// #endif
-
-// #if defined(ARDUINO_ESP32S3_DEV) || defined(CONFIG_IDF_TARGET_ESP32S3)
-// #warning "WM_NOTEMP"
-// #define WM_NOTEMP // disabled temp sensor, have to determine which chip we are on
-// #endif
-
-// #include "soc/efuse_reg.h" // include to add efuse chip rev to info, getChipRevision() is almost always the same though, so not sure why it matters.
-
-// #define esp32autoreconnect    // implement esp32 autoreconnect event listener kludge, @DEPRECATED
-// autoreconnect is WORKING https://github.com/espressif/arduino-esp32/issues/653#issuecomment-405604766
-
 #define WM_WEBSERVERSHIM      // use webserver shim lib
 
 #define WM_G(string_literal)  (String(FPSTR(string_literal)))
 
 #include <WiFi.h>
+#include <esp_idf_version.h>
+#include <esp_log.h>
+#include <esp_netif.h>
+#include <esp_random.h>
+#include <esp_system.h>
+#include <esp_timer.h>
 #include <esp_wifi.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/event_groups.h>
 #include <Update.h>
 #include <mbedtls/sha256.h>
 
@@ -77,14 +64,46 @@
     #include <ESPmDNS.h>
 #endif
 
-#ifdef WM_RTC
-    #include <esp_system.h>
-#endif
-
 #include <DNSServer.h>
 #include <memory>
 #include "WiFiManagerStorage.h"
 
+// Map Kconfig feature flags
+#if defined(CONFIG_WIFIMANAGER_NO_HELP) && !defined(WM_NOHELP)
+  #define WM_NOHELP
+#endif
+
+#ifndef WM_USE_ESP_LOG
+  #if defined(CONFIG_IDF_TARGET_ESP32S2) && defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
+    // On ESP32-S2 with USB-CDC (e.g. PlatformIO precompiled IDF), ESP_LOGx often routes to UART0
+    // instead of USB. Default to Print& Serial (or custom setLogCallback) so logs remain visible.
+    #define WM_USE_ESP_LOG 0
+  #elif defined(CONFIG_WIFIMANAGER_USE_ESP_LOG)
+    #define WM_USE_ESP_LOG 1
+  #elif defined(CONFIG_IDF_TARGET)
+    #define WM_USE_ESP_LOG 1
+  #else
+    #define WM_USE_ESP_LOG 0
+  #endif
+#endif
+
+#ifndef WIFI_MANAGER_ENABLE_OTA
+  #ifdef CONFIG_WIFIMANAGER_ENABLE_OTA
+    #define WIFI_MANAGER_ENABLE_OTA 1
+  #elif defined(CONFIG_IDF_TARGET) && !defined(ARDUINO)
+    #define WIFI_MANAGER_ENABLE_OTA 0
+  #else
+    #define WIFI_MANAGER_ENABLE_OTA 1
+  #endif
+#endif
+
+#ifndef WM_DHCP_CAPTIVE_PORTAL
+  #ifdef CONFIG_WIFIMANAGER_DHCP_CAPTIVE_PORTAL
+    #define WM_DHCP_CAPTIVE_PORTAL 1
+  #else
+    #define WM_DHCP_CAPTIVE_PORTAL 1
+  #endif
+#endif
 
 // Include shared html/css/js skeleton, language independent markup and styles
 // language files only contain words and build markup through WM_HTML_* macros
@@ -93,18 +112,18 @@
 #endif
 
 // Include wm strings vars
-// Pass in strings env override via LANG_XX
-#if defined(LANG_DE)
+// Pass in strings env override via LANG_XX or Kconfig WIFIMANAGER_LANG_XX
+#if defined(LANG_DE) || defined(CONFIG_WIFIMANAGER_LANG_DE)
   #include "wm_strings_de.h"
-#elif defined(LANG_ES)
+#elif defined(LANG_ES) || defined(CONFIG_WIFIMANAGER_LANG_ES)
   #include "wm_strings_es.h"
-#elif defined(LANG_EN)
+#elif defined(LANG_EN) || defined(CONFIG_WIFIMANAGER_LANG_EN)
   #include "wm_strings_en.h"
-#elif defined(LANG_FR)
+#elif defined(LANG_FR) || defined(CONFIG_WIFIMANAGER_LANG_FR)
   #include "wm_strings_fr.h"
-#elif defined(LANG_PT)
+#elif defined(LANG_PT) || defined(CONFIG_WIFIMANAGER_LANG_PT)
   #include "wm_strings_pt.h"
-#elif defined(LANG_PT_BR)
+#elif defined(LANG_PT_BR) || defined(CONFIG_WIFIMANAGER_LANG_PT_BR)
   #include "wm_strings_pt_br.h"
 #else
   #include "wm_strings_en.h"
@@ -112,15 +131,11 @@
 
 // prep string concat vars
 #define WM_STRING2(x) #x
-#define WM_STRING(x) WM_STRING2(x)    
+#define WM_STRING(x) WM_STRING2(x)
 
-// #include <esp_idf_version.h>
 #ifdef ESP_IDF_VERSION
-    // #pragma message "ESP_IDF_VERSION_MAJOR = " WM_STRING(ESP_IDF_VERSION_MAJOR)
-    // #pragma message "ESP_IDF_VERSION_MINOR = " WM_STRING(ESP_IDF_VERSION_MINOR)
-    // #pragma message "ESP_IDF_VERSION_PATCH = " WM_STRING(ESP_IDF_VERSION_PATCH)
     #define VER_IDF_STR WM_STRING(ESP_IDF_VERSION_MAJOR)  "."  WM_STRING(ESP_IDF_VERSION_MINOR)  "."  WM_STRING(ESP_IDF_VERSION_PATCH)
-#else 
+#else
     #define VER_IDF_STR "Unknown"
 #endif
 
@@ -514,8 +529,19 @@ class WiFiManager
     // require auth for OTA, default true
     void          setOTAAuthRequired(bool required);
 
+    // enable/disable the OTA tab and /update endpoints (default true, or Kconfig WIFIMANAGER_ENABLE_OTA)
+    void          setOTAEnabled(bool enable);
+    bool          getOTAEnabled() const;
+
     // set expected SHA-256 of the OTA image, hex string
     void          setOTASHA256(const char *hex);
+
+    // pluggable log sink callback (e.g. for ESP32-S2 USB-CDC, WebSerial, ring buffer, syslog)
+    using wm_log_handler_t = std::function<void(wm_debuglevel_t level, const char *tag, const char *message)>;
+    void          setLogCallback(wm_log_handler_t handler);
+
+    // route default logging through ESP-IDF esp_log.h (true) or Print& _debugPort (false)
+    void          setUseEspLog(bool enable);
 
     // check if config portal is active (true)
     bool          getConfigPortalActive();
@@ -584,20 +610,32 @@ class WiFiManager
     bool          _channelSync            = false; // use same wifi sta channel when starting ap
     int32_t       _apChannel              = 0; // default channel to use for ap, 0 for auto
     bool          _apHidden               = false; // store softap hidden value
+#ifdef CONFIG_WIFIMANAGER_HTTP_PORT
+    uint16_t      _httpPort               = CONFIG_WIFIMANAGER_HTTP_PORT;
+#else
     uint16_t      _httpPort               = 80; // port for webserver
-    // uint8_t       _retryCount             = 0; // counter for retries, probably not needed if synchronous
+#endif
     uint8_t       _connectRetries         = 1; // number of sta connect retries, force reconnect, wait loop (connectimeout) does not always work and first disconnect bails
     bool          _aggresiveReconn        = false; // use an agrressive reconnect strategy, WILL delay conxs
-                                                   // on some conn failure modes will add delays and many retries to work around esp and ap bugs, ie, anti de-auth protections
-                                                   // https://github.com/mrcodetastic/WiFiManager_ESP32/issues/1067
     bool          _allowExit              = true; // allow exit in nonblocking, else user exit/abort calls will be ignored including cptimeout
     bool          _portalRadioTuned       = false; // portal disabled sta autoreconnect and modem sleep, restore on shutdown
     wifi_ps_type_t _portalSleepState      = WIFI_PS_MIN_MODEM; // saved sleep mode, restored on portal shutdown
 
-    #ifdef ESP32
     wifi_event_id_t wm_event_id           = 0;
-    static uint8_t _lastconxresulttmp; // tmp var for esp32 callback
-    #endif
+    std::atomic<uint8_t> _lastconxresulttmp{WL_IDLE_STATUS}; // thread-safe per-instance status from WiFi event task
+
+    // Event-driven WiFi synchronization and non-blocking deferred portal timers
+    EventGroupHandle_t _wifiEventGroup    = nullptr;
+    static constexpr EventBits_t WM_EVT_STA_CONNECTED    = (1 << 0);
+    static constexpr EventBits_t WM_EVT_STA_DISCONNECTED = (1 << 1);
+    static constexpr EventBits_t WM_EVT_SCAN_DONE        = (1 << 2);
+
+    bool          _pendingConnect         = false;
+    uint64_t      _connectAtUs            = 0;
+    bool          _pendingAbort           = false;
+    uint64_t      _abortAtUs              = 0;
+    bool          _pendingReboot          = false;
+    uint64_t      _rebootAtUs             = 0;
 
     #ifndef WL_STATION_WRONG_PASSWORD
     uint8_t WL_STATION_WRONG_PASSWORD     = 7; // @kludge define a WL status for wrong password
@@ -620,10 +658,10 @@ class WiFiManager
     boolean       _paramsInWifi           = true;  // show custom parameters on wifi page
     boolean       _showInfoErase          = true;  // info page erase button
     boolean       _showInfoUpdate         = true;  // info page update button
-    boolean       _showBack               = false; // show back button
+    boolean       _showBack               = true;  // show back button on subpages
     boolean       _enableConfigPortal     = true;  // FOR autoconnect - start config portal if autoconnect failed
     boolean       _disableConfigPortal    = true;  // FOR autoconnect - stop config portal if cp wifi save
-    String        _hostname               = "";    // hostname for esp8266 for dhcp, and or MDNS
+    String        _hostname               = "";    // hostname for dhcp, and or MDNS
 
     const char*   _customHeadElement      = ""; // store custom head element html from user inside <head>
     const char*   _customBodyHeader       = ""; // store custom top body element html from user inside <body>
@@ -632,26 +670,6 @@ class WiFiManager
     String        _bodyClass              = ""; // class to add to body
     String        _title                  = FPSTR(S_brand); // app title -  default WiFiManager
 
-    // internal options
-    
-    // wifiscan notes
-    // currently disabled due to issues with caching, sometimes first scan is empty esp32 wifi not init yet race, or portals hit server nonstop flood
-    // The following are background wifi scanning optimizations
-    // experimental to make scans faster, preload scans after starting cp, and visiting home page, so when you click wifi its already has your list
-    // ideally we would add async and xhr here but I am holding off on js requirements atm
-    // might be slightly buggy since captive portals hammer the home page, @todo workaround this somehow.
-    // cache time helps throttle this
-    // async enables asyncronous scans, so they do not block anything
-    // the refresh button bypasses cache
-    // no aps found is problematic as scans are always going to want to run, leading to page load delays
-    // 
-    // These settings really only make sense with _preloadwifiscan true
-    // but not limited to, we could run continuous background scans on various page hits, or xhr hits
-    // which would be better coupled with asyncscan
-    // atm preload is only done on root hit and startcp
-    // 
-    // preload scanning causes AP to delay showing for users, but also caches and lets the cp load faster once its open
-    //  my scan takes 7-10 seconds
 public:
     boolean       _preloadwifiscan        = false; // preload wifiscan if true
     unsigned int  _scancachetime          = 30000; // ms cache time for preload scans
@@ -676,6 +694,7 @@ protected:
     bool          setupHostname(bool restart);
     
     bool          startAP();
+    void          configureSoftAPCaptivePortalURI();
     void          setupDNSD();
     void          setupHTTPServer();
     void          stopWebServer();
@@ -694,6 +713,9 @@ public:
     void          handleNotFound();
 protected:
     void          HTTPSend(const String &content);
+    void          handleStyle();
+    void          handleScript();
+    void          handleScanJson();
     void          handleRoot();
     void          handleProbe();
     void          handleWifi(boolean scan);
@@ -703,7 +725,6 @@ protected:
 
     void          handleExit();
     void          handleClose();
-    // void          handleErase();
     void          handleErase(boolean opt);
     void          handleParam();
     void          handleWiFiStatus();
@@ -711,6 +732,7 @@ protected:
     String        getCSRFInput();
     bool          validateCSRF();
     void          generateCSRFToken();
+    static bool   constantTimeEquals(const String &a, const String &b);
     void          handleParamSave();
     void          doParamSave();
 
@@ -718,10 +740,10 @@ protected:
     boolean       configPortalHasTimeout();
     uint8_t       processConfigPortal();
     void          stopCaptivePortal();
-	// OTA Update handler
-	void          handleUpdate();
-	void          handleUpdating();
-	void          handleUpdateDone();
+    // OTA Update handler
+    void          handleUpdate();
+    void          handleUpdating();
+    void          handleUpdateDone();
 
 
     // wifi platform abstractions
@@ -744,8 +766,6 @@ protected:
     bool          WiFiSetCountry();
 
     #ifdef ESP32
-
-    // check for arduino or system event system, handle esp32 arduino v2 and IDF
     #if defined(ESP_ARDUINO_VERSION) && defined(ESP_ARDUINO_VERSION_VAL)
         #define WM_ARDUINOEVENTS
     #else
@@ -755,7 +775,6 @@ protected:
     #ifdef WM_NOCOUNTRY
         #warning "ESP32 set country unavailable" 
     #endif
-
 
     void   WiFiEvent(WiFiEvent_t event, arduino_event_info_t info);
     #endif
@@ -782,11 +801,6 @@ protected:
     boolean       reset               = false;
     boolean       configPortalActive  = false;
 
-
-    // these are state flags for portal mode, we are either in webportal mode(STA) or configportal mode(AP)
-    // these are mutually exclusive as STA+AP mode is not supported due to channel restrictions and stability
-    // if we decide to support this, these checks will need to be replaced with something client aware to check if client origin is ap or web
-    // These state checks are critical and used for internal function checks
     boolean       webPortalActive     = false;
     boolean       portalTimeoutResult = false;
 
@@ -807,6 +821,7 @@ protected:
     String        _authPass           = "";
     String        _csrfToken          = "";
     bool          _apPasswordRequired = false;
+    bool          _otaEnabled         = (WIFI_MANAGER_ENABLE_OTA != 0);
     bool          _otaRequireAuth     = true;
     bool          _otaRejected        = false;
     String        _otaExpectedSha256  = "";
@@ -815,13 +830,12 @@ protected:
     wm_state_t    _state              = WM_STATE_IDLE;
 
     boolean _debug  = true;
+    bool    _useEspLog = (WM_USE_ESP_LOG != 0);
+    wm_log_handler_t _logCallback;
     String _debugPrefix = FPSTR(S_debugPrefix);
 
     wm_debuglevel_t debugLvlShow = WM_DEBUG_VERBOSE; // at which level start showing [n] level tags
 
-    // build debuglevel support
-    // @todo use DEBUG_ESP_x?
-    
     // Set default debug level
     #ifndef WM_DEBUG_LEVEL
     #ifdef CONFIG_WIFIMANAGER_DEBUG_LEVEL
@@ -842,25 +856,38 @@ protected:
     uint8_t _debugLevel = 0; // default debug level
     #endif
 
-    // @todo use DEBUG_ESP_PORT ?
     #ifdef WM_DEBUG_PORT
     Print& _debugPort = WM_DEBUG_PORT;
     #else
     Print& _debugPort = Serial; // debug output stream ref
     #endif
 
-    template <typename Generic>
-    void        DEBUG_WM(Generic text);
+    virtual void writeLog(wm_debuglevel_t level, const char *tag, const char *message);
+    void logMessage(wm_debuglevel_t level, const String &text, const String &textb);
 
     template <typename Generic>
-    void        DEBUG_WM(wm_debuglevel_t level,Generic text);
+    void DEBUG_WM(Generic text) {
+      DEBUG_WM(WM_DEBUG_NOTIFY, text, "");
+    }
+
+    template <typename Generic>
+    void DEBUG_WM(wm_debuglevel_t level, Generic text) {
+      if (!_debug || _debugLevel < level) return;
+      DEBUG_WM(level, text, "");
+    }
+
     template <typename Generic, typename Genericb>
-    void        DEBUG_WM(Generic text,Genericb textb);
+    void DEBUG_WM(Generic text, Genericb textb) {
+      DEBUG_WM(WM_DEBUG_NOTIFY, text, textb);
+    }
+
     template <typename Generic, typename Genericb>
-    void        DEBUG_WM(wm_debuglevel_t level, Generic text,Genericb textb);
+    void DEBUG_WM(wm_debuglevel_t level, Generic text, Genericb textb) {
+      if (!_debug || _debugLevel < level) return;
+      logMessage(level, String(text), String(textb));
+    }
 
     // callbacks
-    // @todo use cb list (vector) maybe event ids, allow no return value
     std::function<void(WiFiManager*)> _apcallback;
     std::function<void()> _webservercallback;
     std::function<void()> _savewificallback;

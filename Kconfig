@@ -5,7 +5,37 @@ config WIFIMANAGER_DEBUG_LEVEL
     range 0 5
     default 2
     help
-        Default WiFiManager debug level. 0 is silent, 2 is notify.
+        Default WiFiManager debug level. 0 is silent, 1 is error, 2 is notify/info,
+        3 is verbose, 4 is dev, 5 is max.
+
+config WIFIMANAGER_USE_ESP_LOG
+    bool "Route default logging through ESP-IDF esp_log"
+    default y
+    help
+        When enabled, default WiFiManager log messages are emitted via ESP_LOGE/I/D/V
+        under tag "wm", respecting CONFIG_LOG_MAXIMUM_LEVEL and runtime esp_log_level_set().
+        Custom Print& streams passed to the WiFiManager(Print&) constructor still use Print.
+
+config WIFIMANAGER_NVS_NAMESPACE
+    string "NVS namespace"
+    default "wifimgr"
+    help
+        Dedicated NVS namespace used to store WiFi credentials and custom parameters.
+        Maximum 15 characters.
+
+config WIFIMANAGER_MAX_NETWORKS
+    int "Maximum saved WiFi networks"
+    range 1 10
+    default 5
+    help
+        Number of WiFi credential sets retained in NVS for automatic fallback retry.
+
+config WIFIMANAGER_HTTP_PORT
+    int "Default portal HTTP port"
+    range 1 65535
+    default 80
+    help
+        TCP port for the captive and web configuration portals.
 
 config WIFIMANAGER_AP_PASSWORD_REQUIRED
     bool "Require an AP password"
@@ -13,9 +43,18 @@ config WIFIMANAGER_AP_PASSWORD_REQUIRED
     help
         When enabled, startConfigPortal fails if no AP password is provided.
 
+config WIFIMANAGER_ENABLE_OTA
+    bool "Enable OTA firmware update tab and endpoints"
+    default y
+    help
+        When enabled, the OTA Update menu item and /update endpoint are available
+        (still requiring authentication if WIFIMANAGER_OTA_AUTH_REQUIRED is set).
+        Disable to hide the Update tab and compile/disable OTA endpoints by default.
+
 config WIFIMANAGER_OTA_AUTH_REQUIRED
     bool "Require authentication for OTA"
     default y
+    depends on WIFIMANAGER_ENABLE_OTA
     help
         When enabled, OTA uploads require setAuth() to have been called.
 
@@ -35,5 +74,39 @@ config WIFIMANAGER_DISABLE_PORTAL_RADIO_TUNING
         When the portal starts, WiFiManager disables station auto reconnect and
         modem sleep so the softAP is not dragged off channel while portal
         clients are connected. Enable this to keep the previous behaviour.
+
+config WIFIMANAGER_DHCP_CAPTIVE_PORTAL
+    bool "Advertise Captive Portal URI via DHCP Option 114 (RFC 8910)"
+    default y
+    help
+        When enabled, WiFiManager configures DHCP Option 114 on the SoftAP esp_netif
+        (when supported by the ESP-IDF version) so modern iOS, Android, and macOS
+        clients open the captive portal natively.
+
+config WIFIMANAGER_NO_HELP
+    bool "Compile out the Info page help table"
+    default n
+    help
+        Reduces flash footprint by omitting the endpoint help table from the Info page.
+
+choice WIFIMANAGER_LANGUAGE
+    prompt "Portal UI language"
+    default WIFIMANAGER_LANG_EN
+    help
+        Select the compile-time language pack for the captive portal UI.
+
+config WIFIMANAGER_LANG_EN
+    bool "English (en-US)"
+config WIFIMANAGER_LANG_DE
+    bool "German (de-DE)"
+config WIFIMANAGER_LANG_ES
+    bool "Spanish (es-ES)"
+config WIFIMANAGER_LANG_FR
+    bool "French (fr-FR)"
+config WIFIMANAGER_LANG_PT
+    bool "Portuguese (pt-PT)"
+config WIFIMANAGER_LANG_PT_BR
+    bool "Brazilian Portuguese (pt-BR)"
+endchoice
 
 endmenu

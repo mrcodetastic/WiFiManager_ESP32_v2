@@ -1,5 +1,9 @@
-version: "3.0.0"
-description: "WiFi configuration manager with captive portal for ESP32"
+version: "3.1.0"
+description: "ESP32 WiFi configuration manager with captive portal, native NVS persistence, and ESP-IDF 5.x integration"
 url: "https://github.com/mrcodetastic/WiFiManager_ESP32"
 dependencies:
   idf: ">=5.0"
+  espressif/arduino-esp32:
+    version: ">=3.0.0"
+    rules:
+      - if: "idf_version >=5.0"

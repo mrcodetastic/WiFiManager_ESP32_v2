@@ -13,11 +13,13 @@
 #ifndef _WM_CONSTS_H
 #define _WM_CONSTS_H
 
+#include <stddef.h>
+#include <stdint.h>
 
 // -----------------------------------------------------------------------------------------------
 // TOKENS
 
-const char WM_VERSION_STR[] PROGMEM = "v3.0.0";
+const char WM_VERSION_STR[] PROGMEM = "v3.1.0";
 
 static const char _wifi_token[]       PROGMEM = "wifi";
 static const char _wifinoscan_token[] PROGMEM = "wifinoscan";
@@ -61,6 +63,9 @@ const char R_erase[]              PROGMEM = "/erase";
 const char R_status[]             PROGMEM = "/status";
 const char R_update[]             PROGMEM = "/update";
 const char R_updatedone[]         PROGMEM = "/u";
+const char R_style[]              PROGMEM = "/style.css";
+const char R_script[]             PROGMEM = "/app.js";
+const char R_scanjson[]           PROGMEM = "/scan.json";
 
 
 // Classes
@@ -109,6 +114,9 @@ const char T_h[]                  PROGMEM = "{h}"; // @token h
 const char HTTP_HEAD_CL[]         PROGMEM = "Content-Length";
 const char HTTP_HEAD_CT[]         PROGMEM = "text/html";
 const char HTTP_HEAD_CT2[]        PROGMEM = "text/plain";
+const char HTTP_HEAD_CT_CSS[]     PROGMEM = "text/css";
+const char HTTP_HEAD_CT_JS[]      PROGMEM = "application/javascript";
+const char HTTP_HEAD_CT_JSON[]    PROGMEM = "application/json";
 const char HTTP_HEAD_CORS[]       PROGMEM = "Access-Control-Allow-Origin";
 const char HTTP_HEAD_CORS_ALLOW_ALL[]  PROGMEM = "*";
 
@@ -133,8 +141,19 @@ const char * const AUTH_MODE_NAMES[] PROGMEM
     "WPA2_PSK",
     "WPA_WPA2_PSK",
     "WPA2_ENTERPRISE",
+    "WPA3_PSK",
+    "WPA2_WPA3_PSK",
+    "WAPI_PSK",
+    "OWE",
+    "WPA3_ENT_192",
+    "WPA3_EXT_PSK",
+    "WPA3_EXT_PSK_MIXED",
+    "DPP",
+    "WPA3_ENTERPRISE",
+    "WPA2_WPA3_ENTERPRISE",
     "MAX"
 };
+const size_t AUTH_MODE_NAMES_COUNT = sizeof(AUTH_MODE_NAMES) / sizeof(AUTH_MODE_NAMES[0]);
 #endif
 
 const char* const WIFI_MODES[] PROGMEM = { "NULL", "STA", "AP", "STA+AP" };

@@ -14,10 +14,6 @@
 
 #if defined(ESP32)
 
-#ifdef ESP32
-uint8_t WiFiManager::_lastconxresulttmp = WL_IDLE_STATUS;
-#endif
-
 /**
  * --------------------------------------------------------------------------------
  *  WiFiManagerParameter
@@ -218,15 +214,18 @@ int WiFiManager::getParametersCount() {
 **/
 
 // constructors
-WiFiManager::WiFiManager(Print& consolePort):_debugPort(consolePort){
+WiFiManager::WiFiManager(Print& consolePort) : _useEspLog(false), _debugPort(consolePort) {
   WiFiManagerInit();
 }
 
 WiFiManager::WiFiManager() {
-  WiFiManagerInit();  
+  WiFiManagerInit();
 }
 
-void WiFiManager::WiFiManagerInit(){
+void WiFiManager::WiFiManagerInit() {
+  if (!_wifiEventGroup) {
+    _wifiEventGroup = xEventGroupCreate();
+  }
   setMenu(_menuIdsDefault);
   generateCSRFToken();
 #ifdef CONFIG_WIFIMANAGER_AP_PASSWORD_REQUIRED
@@ -235,31 +234,33 @@ void WiFiManager::WiFiManagerInit(){
 #ifdef CONFIG_WIFIMANAGER_OTA_AUTH_REQUIRED
   _otaRequireAuth = true;
 #endif
-  if(_debug && _debugLevel >= WM_DEBUG_DEV) debugPlatformInfo();
+  if (_debug && _debugLevel >= WM_DEBUG_DEV) debugPlatformInfo();
   _max_params = WIFI_MANAGER_MAX_PARAMS;
 }
 
 // destructor
 WiFiManager::~WiFiManager() {
   _end();
-  // parameters
-  // @todo below belongs to wifimanagerparameter
-  if (_params != NULL){
+  if (_params != NULL) {
     #ifdef WM_DEBUG_LEVEL
-    DEBUG_WM(WM_DEBUG_DEV,F("freeing allocated params!"));
+    DEBUG_WM(WM_DEBUG_DEV, F("freeing allocated params!"));
     #endif
     free(_params);
     _params = NULL;
   }
 
-  // remove event
-  // WiFi.onEvent(std::bind(&WiFiManager::WiFiEvent,this,_1,_2));
-  #ifdef ESP32
+  if (wm_event_id != 0) {
     WiFi.removeEvent(wm_event_id);
-  #endif
+    wm_event_id = 0;
+  }
+
+  if (_wifiEventGroup) {
+    vEventGroupDelete(_wifiEventGroup);
+    _wifiEventGroup = nullptr;
+  }
 
   #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_DEV,F("unloading"));
+  DEBUG_WM(WM_DEBUG_DEV, F("unloading"));
   #endif
 }
 
@@ -538,18 +539,49 @@ bool WiFiManager::startAP(){
   #endif
 
   // set ap hostname
-  #ifdef ESP32
-    if(ret && _hostname != ""){
-      bool res =  WiFi.softAPsetHostname(_hostname.c_str());
-      #ifdef WM_DEBUG_LEVEL
-      DEBUG_WM(WM_DEBUG_VERBOSE,F("setting softAP Hostname:"),_hostname);
-      if(!res)DEBUG_WM(WM_DEBUG_ERROR,F("[ERROR] hostname: AP set failed!"));
-      DEBUG_WM(WM_DEBUG_DEV,F("hostname: AP: "),WiFi.softAPgetHostname());
-      #endif
-   }
-  #endif
+  if (ret && _hostname != "") {
+    bool res = WiFi.softAPsetHostname(_hostname.c_str());
+    #ifdef WM_DEBUG_LEVEL
+    DEBUG_WM(WM_DEBUG_VERBOSE, F("setting softAP Hostname:"), _hostname);
+    if (!res) DEBUG_WM(WM_DEBUG_ERROR, F("[ERROR] hostname: AP set failed!"));
+    DEBUG_WM(WM_DEBUG_DEV, F("hostname: AP: "), WiFi.softAPgetHostname());
+    #endif
+  }
+
+  if (ret && _enableCaptivePortal) {
+    configureSoftAPCaptivePortalURI();
+  }
 
   return ret;
+}
+
+void WiFiManager::configureSoftAPCaptivePortalURI() {
+#if WM_DHCP_CAPTIVE_PORTAL && defined(ESP_NETIF_CAPTIVEPORTAL_URI)
+  esp_netif_t *apNetif = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+  if (!apNetif) {
+    return;
+  }
+  String uri = String(F("http://")) + toStringIp(WiFi.softAPIP());
+  if (_httpPort != 80) {
+    uri += ":" + String(_httpPort);
+  }
+  uri += "/";
+  esp_netif_dhcps_stop(apNetif);
+  esp_err_t err = esp_netif_dhcps_option(
+      apNetif,
+      ESP_NETIF_OP_SET,
+      ESP_NETIF_CAPTIVEPORTAL_URI,
+      const_cast<char *>(uri.c_str()),
+      uri.length());
+  esp_netif_dhcps_start(apNetif);
+  #ifdef WM_DEBUG_LEVEL
+  if (err == ESP_OK) {
+    DEBUG_WM(WM_DEBUG_VERBOSE, F("DHCP Option 114 Captive-Portal URI set:"), uri);
+  } else {
+    DEBUG_WM(WM_DEBUG_DEV, F("DHCP Option 114 not set, err:"), static_cast<int>(err));
+  }
+  #endif
+#endif
 }
 
 /**
@@ -558,7 +590,8 @@ bool WiFiManager::startAP(){
  * @return {[type]} [description]
  */
 void WiFiManager::startWebPortal() {
-  if(configPortalActive || webPortalActive) return;
+  if (configPortalActive || webPortalActive) return;
+  _begin();
   connect = abort = false;
   setupConfigPortal();
   webPortalActive = true;
@@ -618,76 +651,7 @@ boolean WiFiManager::configPortalHasTimeout(){
     return false;
 }
 
-void WiFiManager::setupHTTPServer(){
-
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(F("Starting Web Portal"));
-  #endif
-
-  if(_httpPort != 80) {
-    #ifdef WM_DEBUG_LEVEL
-    DEBUG_WM(WM_DEBUG_VERBOSE,F("http server started with custom port: "),_httpPort); // @todo not showing ip
-    #endif
-  }
-
-  server.reset(new WM_WebServer(_httpPort));
-  // This is not the safest way to reset the webserver, it can cause crashes on callbacks initilized before this and since its a shared pointer...
-
-  if ( _webservercallback != NULL) {
-    #ifdef WM_DEBUG_LEVEL
-    DEBUG_WM(WM_DEBUG_VERBOSE,F("[CB] _webservercallback calling"));
-    #endif
-    _webservercallback(); // @CALLBACK
-  }
-  // @todo add a new callback maybe, after webserver started, callback cannot override handlers, but can grab them first
-  
-  /* Setup httpd callbacks, web pages: root, wifi config pages, SO captive portal detectors and not found. */
-
-  // Register portal routes
-  server->on(WM_G(R_root),       std::bind(&WiFiManager::handleRoot, this));
-  server->on(WM_G(R_wifi),       std::bind(&WiFiManager::handleWifi, this, true));
-  server->on(WM_G(R_wifinoscan), std::bind(&WiFiManager::handleWifi, this, false));
-  server->on(WM_G(R_wifisave),   std::bind(&WiFiManager::handleWifiSave, this));
-  server->on(WM_G(R_info),       std::bind(&WiFiManager::handleInfo, this));
-  server->on(WM_G(R_param),      std::bind(&WiFiManager::handleParam, this));
-  server->on(WM_G(R_paramsave),  std::bind(&WiFiManager::handleParamSave, this));
-  server->on(WM_G(R_restart),    std::bind(&WiFiManager::handleReset, this));
-  server->on(WM_G(R_exit),       std::bind(&WiFiManager::handleExit, this));
-  server->on(WM_G(R_close),      std::bind(&WiFiManager::handleClose, this));
-  server->on(WM_G(R_erase),      std::bind(&WiFiManager::handleErase, this, false));
-  server->on(WM_G(R_status),     std::bind(&WiFiManager::handleWiFiStatus, this));
-  server->onNotFound (std::bind(&WiFiManager::handleNotFound, this));
-  
-  server->on(WM_G(R_update), std::bind(&WiFiManager::handleUpdate, this));
-  server->on(WM_G(R_updatedone), HTTP_POST, std::bind(&WiFiManager::handleUpdateDone, this), std::bind(&WiFiManager::handleUpdating, this));
-
-  // Common captive portal probe endpoints. These are intentionally
-  // unauthenticated so that OS connectivity checks still trigger the portal
-  // popup (iOS/macOS CNA, Android, Windows NCSI, Firefox, Linux).
-  server->on("/generate_204", std::bind(&WiFiManager::handleProbe, this));
-  server->on("/gen_204", std::bind(&WiFiManager::handleProbe, this));
-  server->on("/hotspot-detect.html", std::bind(&WiFiManager::handleProbe, this));
-  server->on("/library/test/success.html", std::bind(&WiFiManager::handleProbe, this));
-  server->on("/ncsi.txt", std::bind(&WiFiManager::handleProbe, this));
-  server->on("/connecttest.txt", std::bind(&WiFiManager::handleProbe, this));
-  server->on("/redirect", std::bind(&WiFiManager::handleProbe, this));
-  server->on("/connectivitycheck.gstatic.com/generate_204", std::bind(&WiFiManager::handleProbe, this));
-  server->on("/canonical.html", std::bind(&WiFiManager::handleProbe, this));
-  server->on("/success.txt", std::bind(&WiFiManager::handleProbe, this));
-  server->on("/check_network_status.txt", std::bind(&WiFiManager::handleProbe, this));
-
-  server->begin(); // Web server start
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_VERBOSE,F("HTTP server started"));
-  #endif
-}
-
-void WiFiManager::stopWebServer() {
-  if (server) {
-    server->stop();
-    server.reset();
-  }
-}
+// setupHTTPServer() and stopWebServer() live in WiFiManagerHTTP.cpp.
 
 void WiFiManager::setupDNSD(){
   dnsServer.reset(new DNSServer());
@@ -852,152 +816,135 @@ boolean  WiFiManager::startConfigPortal(char const *apName, char const *apPasswo
         break;
     }
 
-    if(!configPortalActive) break;
+    if (!configPortalActive) break;
 
-    yield(); // watchdog
+    vTaskDelay(pdMS_TO_TICKS(10)); // Cooperative FreeRTOS yield & IDLE WDT feed
   }
 
   #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_NOTIFY,F("config portal exiting"));
+  DEBUG_WM(WM_DEBUG_NOTIFY, F("config portal exiting"));
   #endif
   return result;
 }
 
-/**
- * [process description]
- * @access public
- * @return bool connected
- */
-boolean WiFiManager::process(){
-    if(webPortalActive || (configPortalActive && !_configPortalIsBlocking)){
-      // if timed out or abort, break
-      if(_allowExit && (configPortalHasTimeout() || abort)){
+boolean WiFiManager::process() {
+  if (webPortalActive || (configPortalActive && !_configPortalIsBlocking)) {
+    if (_allowExit && (configPortalHasTimeout() || abort)) {
+      #ifdef WM_DEBUG_LEVEL
+      DEBUG_WM(WM_DEBUG_DEV, F("process loop abort"));
+      #endif
+      webPortalActive = false;
+      shutdownConfigPortal();
+      if (_configportaltimeoutcallback != NULL) {
         #ifdef WM_DEBUG_LEVEL
-        DEBUG_WM(WM_DEBUG_DEV,F("process loop abort"));
+        DEBUG_WM(WM_DEBUG_VERBOSE, F("[CB] config portal timeout callback"));
         #endif
-        webPortalActive = false;
-        shutdownConfigPortal();
-        if (_configportaltimeoutcallback != NULL) {
-          #ifdef WM_DEBUG_LEVEL
-          DEBUG_WM(WM_DEBUG_VERBOSE,F("[CB] config portal timeout callback"));
-          #endif
-          _configportaltimeoutcallback();  // @CALLBACK
-        }
-        return false;
+        _configportaltimeoutcallback();
       }
-
-      uint8_t state = processConfigPortal(); // state is WL_IDLE or WL_CONNECTED/FAILED
-      return state == WL_CONNECTED;
+      return false;
     }
-    return false;
+
+    uint8_t state = processConfigPortal();
+    return state == WL_CONNECTED;
+  }
+  return false;
 }
 
-/**
- * [processConfigPortal description]
- * using esp wl_status enums as returns for now, should be fine
- * returns WL_IDLE_STATUS or WL_CONNECTED/WL_CONNECT_FAILED upon connect/save flag
- * 
- * @return {[type]} [description]
- */
-uint8_t WiFiManager::processConfigPortal(){
-    if(configPortalActive){
-      //DNS handler
-      dnsServer->processNextRequest();
-    }
+uint8_t WiFiManager::processConfigPortal() {
+  if (configPortalActive && dnsServer) {
+    dnsServer->processNextRequest();
+  }
 
-    //HTTP handler
+  if (server) {
     server->handleClient();
+  }
 
-    // Waiting for save...
-    if(connect) {
-      connect = false;
+  uint64_t nowUs = static_cast<uint64_t>(esp_timer_get_time());
+
+  // Non-blocking deferred reboot (e.g., after /restart, /erase, or OTA completion)
+  if (_pendingReboot && nowUs >= _rebootAtUs) {
+    _pendingReboot = false;
+    reboot();
+  }
+
+  // Non-blocking deferred portal exit (e.g., after /exit)
+  if (_pendingAbort && nowUs >= _abortAtUs) {
+    _pendingAbort = false;
+    abort = true;
+    return WL_IDLE_STATUS;
+  }
+
+  // Non-blocking deferred STA connect after portal form save
+  if (connect && (!_pendingConnect || nowUs >= _connectAtUs)) {
+    connect = false;
+    _pendingConnect = false;
+    #ifdef WM_DEBUG_LEVEL
+    DEBUG_WM(WM_DEBUG_VERBOSE, F("processing save"));
+    #endif
+
+    if (_ssid == "") {
       #ifdef WM_DEBUG_LEVEL
-      DEBUG_WM(WM_DEBUG_VERBOSE,F("processing save"));
+      DEBUG_WM(WM_DEBUG_VERBOSE, F("No ssid, skipping wifi save"));
       #endif
-      if(_enableCaptivePortal) delay(_cpclosedelay); // keeps the captiveportal from closing to fast.
-
-      // skip wifi if no ssid
-      if(_ssid == ""){
-        #ifdef WM_DEBUG_LEVEL
-        DEBUG_WM(WM_DEBUG_VERBOSE,F("No ssid, skipping wifi save"));
-        #endif
-      }
-      else{
-        // attempt sta connection to submitted _ssid, _pass
-        uint8_t res = connectWifi(_ssid, _pass, _connectonsave) == WL_CONNECTED;
-        if (res || (!_connectonsave)) {
-          if (_storageReady && _ssid != "") {
-            _storage.clearCredentials();
-            _storage.saveCredentials(_ssid, _pass);
-            _defaultssid = _ssid;
-            _defaultpass = _pass;
-          }
-          #ifdef WM_DEBUG_LEVEL
-          if(!_connectonsave){
-            DEBUG_WM(F("SAVED with no connect to new AP"));
-          } else {
-            DEBUG_WM(F("Connect to new AP [SUCCESS]"));
-            DEBUG_WM(F("Got IP Address:"));
-            DEBUG_WM(WiFi.localIP());
-          }
-          #endif
-
-          if ( _savewificallback != NULL) {
-            #ifdef WM_DEBUG_LEVEL
-            DEBUG_WM(WM_DEBUG_VERBOSE,F("[CB] _savewificallback calling"));
-            #endif
-            _savewificallback(); // @CALLBACK
-          }
-          if(!_connectonsave) return WL_IDLE_STATUS;
-          if(_disableConfigPortal) shutdownConfigPortal();
-          _state = WM_STATE_CONNECTED;
-          return WL_CONNECTED; // CONNECT SUCCESS
+    } else {
+      uint8_t res = connectWifi(_ssid, _pass, _connectonsave) == WL_CONNECTED;
+      if (res || (!_connectonsave)) {
+        if (_storageReady && _ssid != "") {
+          _storage.clearCredentials();
+          _storage.saveCredentials(_ssid, _pass);
+          _defaultssid = _ssid;
+          _defaultpass = _pass;
         }
         #ifdef WM_DEBUG_LEVEL
-        DEBUG_WM(WM_DEBUG_ERROR,F("[ERROR] Connect to new AP Failed"));
-        #endif
-      }
- 
-      if (_shouldBreakAfterConfig) {
-
-        // do save callback
-        // @todo this is more of an exiting callback than a save, clarify when this should actually occur
-        // confirm or verify data was saved to make this more accurate callback
-        if ( _savewificallback != NULL) {
-          #ifdef WM_DEBUG_LEVEL
-          DEBUG_WM(WM_DEBUG_VERBOSE,F("[CB] WiFi/Param save callback"));
-          #endif
-          _savewificallback(); // @CALLBACK
+        if (!_connectonsave) {
+          DEBUG_WM(F("SAVED with no connect to new AP"));
+        } else {
+          DEBUG_WM(F("Connect to new AP [SUCCESS]"));
+          DEBUG_WM(F("Got IP Address:"));
+          DEBUG_WM(WiFi.localIP());
         }
-        if(_disableConfigPortal) shutdownConfigPortal();
-        _state = WM_STATE_FAILED;
-        return WL_CONNECT_FAILED; // CONNECT FAIL
-      }
-      else if(_configPortalIsBlocking){
-        // clear save strings
-        _ssid = "";
-        _pass = "";
-        // if connect fails, turn sta off to stabilize AP
-        WiFi_Disconnect();
-        WiFi_enableSTA(false);
-        #ifdef WM_DEBUG_LEVEL
-        DEBUG_WM(WM_DEBUG_VERBOSE,F("Processing - Disabling STA"));
         #endif
+
+        if (_savewificallback != NULL) {
+          #ifdef WM_DEBUG_LEVEL
+          DEBUG_WM(WM_DEBUG_VERBOSE, F("[CB] _savewificallback calling"));
+          #endif
+          _savewificallback();
+        }
+        if (!_connectonsave) return WL_IDLE_STATUS;
+        if (_disableConfigPortal) shutdownConfigPortal();
+        _state = WM_STATE_CONNECTED;
+        return WL_CONNECTED;
       }
-      else{
-        // non blocking: keep the portal open, but do not leave a failing sta
-        // attached, it drags the softAP off channel and drops portal clients
-        _ssid = "";
-        _pass = "";
-        WiFi_Disconnect();
-        WiFi_enableSTA(false);
-        #ifdef WM_DEBUG_LEVEL
-        DEBUG_WM(WM_DEBUG_VERBOSE,F("Portal is non blocking - remaining open, STA disabled"));
-        #endif        
-      }
+      #ifdef WM_DEBUG_LEVEL
+      DEBUG_WM(WM_DEBUG_ERROR, F("[ERROR] Connect to new AP Failed"));
+      #endif
     }
 
-    return WL_IDLE_STATUS;
+    if (_shouldBreakAfterConfig) {
+      if (_savewificallback != NULL) {
+        #ifdef WM_DEBUG_LEVEL
+        DEBUG_WM(WM_DEBUG_VERBOSE, F("[CB] WiFi/Param save callback"));
+        #endif
+        _savewificallback();
+      }
+      if (_disableConfigPortal) shutdownConfigPortal();
+      _state = WM_STATE_FAILED;
+      return WL_CONNECT_FAILED;
+    } else {
+      _ssid = "";
+      _pass = "";
+      WiFi_Disconnect();
+      WiFi_enableSTA(false);
+      #ifdef WM_DEBUG_LEVEL
+      DEBUG_WM(WM_DEBUG_VERBOSE, _configPortalIsBlocking
+          ? F("Processing - Disabling STA")
+          : F("Portal is non blocking - remaining open, STA disabled"));
+      #endif
+    }
+  }
+
+  return WL_IDLE_STATUS;
 }
 
 /**
@@ -1152,18 +1099,20 @@ uint8_t WiFiManager::connectWifi(String ssid, String pass, bool connect) {
  * @return bool success
  * @return connect only save if false
  */
-bool WiFiManager::wifiConnectNew(String ssid, String pass,bool connect){
+bool WiFiManager::wifiConnectNew(String ssid, String pass, bool connect) {
   bool ret = false;
   #ifdef WM_DEBUG_LEVEL
-  // DEBUG_WM(WM_DEBUG_DEV,F("CONNECTED: "),WiFi.status() == WL_CONNECTED ? "Y" : "NO");
-  DEBUG_WM(F("Connecting to NEW AP:"),ssid);
-  DEBUG_WM(WM_DEBUG_DEV,F("Using Password:"),"***");
+  DEBUG_WM(F("Connecting to NEW AP:"), ssid);
+  DEBUG_WM(WM_DEBUG_DEV, F("Using Password:"), "***");
   #endif
-  WiFi_enableSTA(true,storeSTAmode); // storeSTAmode will also toggle STA on in default opmode (persistent) if true (default)
-  WiFi.persistent(false);
+  if (_wifiEventGroup) {
+    xEventGroupClearBits(_wifiEventGroup, WM_EVT_STA_CONNECTED | WM_EVT_STA_DISCONNECTED);
+  }
+  _lastconxresulttmp.store(WL_IDLE_STATUS);
+  WiFi_enableSTA(true, storeSTAmode);
   ret = WiFi.begin(ssid.c_str(), pass.c_str(), 0, NULL, connect);
   #ifdef WM_DEBUG_LEVEL
-  if(!ret) DEBUG_WM(WM_DEBUG_ERROR,F("[ERROR] wifi begin failed"));
+  if (!ret) DEBUG_WM(WM_DEBUG_ERROR, F("[ERROR] wifi begin failed"));
   #endif
   return ret;
 }
@@ -1248,269 +1197,81 @@ bool WiFiManager::setSTAConfig(){
   return ret;
 }
 
-// @todo change to getLastFailureReason and do not touch conxresult
-void WiFiManager::updateConxResult(uint8_t status){
-  // hack in wrong password detection
+void WiFiManager::updateConxResult(uint8_t status) {
   _lastconxresult = status;
-  if(_lastconxresult == WL_CONNECT_FAILED || _lastconxresult == WL_DISCONNECTED){
+  if (_lastconxresult == WL_CONNECT_FAILED || _lastconxresult == WL_DISCONNECTED) {
+    uint8_t tmp = _lastconxresulttmp.load();
     #ifdef WM_DEBUG_LEVEL
-    DEBUG_WM(WM_DEBUG_DEV,F("lastconxresulttmp:"),getWLStatusString(_lastconxresulttmp));
+    DEBUG_WM(WM_DEBUG_DEV, F("lastconxresulttmp:"), getWLStatusString(tmp));
     #endif
-    if(_lastconxresulttmp != WL_IDLE_STATUS){
-      _lastconxresult    = _lastconxresulttmp;
+    if (tmp != WL_IDLE_STATUS) {
+      _lastconxresult = tmp;
     }
   }
   #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_DEV,F("lastconxresult:"),getWLStatusString(_lastconxresult));
+  DEBUG_WM(WM_DEBUG_DEV, F("lastconxresult:"), getWLStatusString(_lastconxresult));
   #endif
 }
 
- 
 uint8_t WiFiManager::waitForConnectResult() {
   #ifdef WM_DEBUG_LEVEL
-  if(_connectTimeout > 0) DEBUG_WM(WM_DEBUG_DEV,_connectTimeout,F("ms connectTimeout set")); 
+  if (_connectTimeout > 0) DEBUG_WM(WM_DEBUG_DEV, _connectTimeout, F("ms connectTimeout set"));
   #endif
   return waitForConnectResult(_connectTimeout);
 }
 
-/**
- * waitForConnectResult
- * @param  uint16_t timeout  in seconds
- * @return uint8_t  WL Status
- */
 uint8_t WiFiManager::waitForConnectResult(uint32_t timeout) {
-  if (timeout == 0){
+  if (timeout == 0) {
     #ifdef WM_DEBUG_LEVEL
     DEBUG_WM(F("connectTimeout not set, ESP waitForConnectResult..."));
     #endif
     return WiFi.waitForConnectResult();
   }
 
-  unsigned long timeoutmillis = millis() + timeout;
   #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_VERBOSE,timeout,F("ms timeout, waiting for connect..."));
+  DEBUG_WM(WM_DEBUG_VERBOSE, timeout, F("ms timeout, waiting for connect..."));
   #endif
+
+  if (WiFi.status() == WL_CONNECTED) {
+    return WL_CONNECTED;
+  }
+
+  // Event-driven wait via FreeRTOS EventGroup (no delay(100) busy polling).
+  if (_wifiEventGroup && wm_event_id != 0) {
+    int64_t deadlineUs = esp_timer_get_time() + static_cast<int64_t>(timeout) * 1000LL;
+    while (esp_timer_get_time() < deadlineUs) {
+      int64_t remMs = (deadlineUs - esp_timer_get_time()) / 1000LL;
+      if (remMs <= 0) break;
+      TickType_t waitTicks = pdMS_TO_TICKS(remMs > 500 ? 500 : remMs);
+      EventBits_t bits = xEventGroupWaitBits(
+          _wifiEventGroup,
+          WM_EVT_STA_CONNECTED | WM_EVT_STA_DISCONNECTED,
+          pdTRUE,
+          pdFALSE,
+          waitTicks);
+      uint8_t status = WiFi.status();
+      if ((bits & WM_EVT_STA_CONNECTED) || status == WL_CONNECTED) {
+        return WL_CONNECTED;
+      }
+      if ((bits & WM_EVT_STA_DISCONNECTED) &&
+          (status == WL_CONNECT_FAILED || _lastconxresulttmp.load() == WL_STATION_WRONG_PASSWORD)) {
+        return status;
+      }
+    }
+    return WiFi.status();
+  }
+
+  // Fallback if event handler was not registered.
+  int64_t deadlineUs = esp_timer_get_time() + static_cast<int64_t>(timeout) * 1000LL;
   uint8_t status = WiFi.status();
-  
-  while(millis() < timeoutmillis) {
+  while (esp_timer_get_time() < deadlineUs) {
     status = WiFi.status();
-    // @todo detect additional states, connect happens, then dhcp then get ip, there is some delay here, make sure not to timeout if waiting on IP
     if (status == WL_CONNECTED || status == WL_CONNECT_FAILED) {
       return status;
     }
-    #ifdef WM_DEBUG_LEVEL
-    DEBUG_WM (WM_DEBUG_VERBOSE,F("."));
-    #endif
-    delay(100);
+    vTaskDelay(pdMS_TO_TICKS(50));
   }
   return status;
-}
-
-String WiFiManager::getHTTPHead(String title, String classes){
-  String page;
-  // head is shell + script + stylesheet + title, the stylesheet alone is ~3.5k
-  page.reserve(4096);
-  page += FPSTR(HTTP_HEAD_START);
-  page.replace(FPSTR(T_v), title);
-  page += FPSTR(HTTP_SCRIPT);
-  page += FPSTR(HTTP_STYLE);
-  page += _customHeadElement;
-
-  String p = FPSTR(HTTP_HEAD_END);
-  if (_bodyClass != "") {
-    if (classes != "") {
-      classes += " ";  // add spacing, if necessary
-    }
-    classes += _bodyClass;  // add class str
-  }
-  p.replace(FPSTR(T_c), classes);
-  page += p;
-
-  if (_customBodyHeader) {
-    page += _customBodyHeader;
-  }
-
-  return page;
-}
-
-String WiFiManager::getHTTPEnd() {
-  String end = FPSTR(HTTP_END);
-
-  if (_customBodyFooter) {
-    end = String(_customBodyFooter) + end;
-  }
-
-  return end;
-}
-
-void WiFiManager::HTTPSend(const String &content){
-  server->send(200, FPSTR(HTTP_HEAD_CT), content);
-}
-
-/** 
- * HTTPD handler for page requests
- */
-bool WiFiManager::handleRequest() {
-  _webPortalAccessed = millis();
-
-  if (_authEnabled) {
-    if (!server->authenticate(_authUser.c_str(), _authPass.c_str())) {
-      server->requestAuthentication(HTTPAuthMethod::BASIC_AUTH);
-      DEBUG_WM(WM_DEBUG_DEV,F("AUTH FAIL"));
-      return false;
-    }
-  }
-  return true;
-}
-
-/** 
- * HTTPD CALLBACK root or redirect to captive portal
- */
-void WiFiManager::handleProbe() {
-  String portal = String(F("http://")) + toStringIp(WiFi.softAPIP());
-  if (_httpPort != 80) {
-    portal += ":" + String(_httpPort);
-  }
-  portal += "/";
-  server->sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
-  server->sendHeader(F("Pragma"), F("no-cache"));
-  server->sendHeader(F("Expires"), F("-1"));
-  server->sendHeader(F("Connection"), F("close"));
-  server->sendHeader(F("Location"), portal, true);
-  String body = F("<!doctype html><html><head><meta http-equiv=\"refresh\" content=\"0;url=");
-  body += portal;
-  body += F("\"></head><body>Redirecting to <a href=\"");
-  body += portal;
-  body += F("\">captive portal</a>...</body></html>");
-  server->send(302, FPSTR(HTTP_HEAD_CT), body);
-}
-
-void WiFiManager::handleRoot() {
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_VERBOSE,F("<- HTTP Root"));
-  #endif
-  if (captivePortal()) return; // If captive portal redirect instead of displaying the page
-  if (!handleRequest()) return;
-  String page = getHTTPHead(_title, FPSTR(C_root)); // @token options @todo replace options with title
-  String str  = FPSTR(HTTP_ROOT_MAIN); // @todo custom title
-  str.replace(FPSTR(T_t),_title);
-  str.replace(FPSTR(T_v),configPortalActive ? _apName : (getWiFiHostname() + " - " + WiFi.localIP().toString())); // use ip if ap is not active for heading @todo use hostname?
-  page += str;
-  page += FPSTR(HTTP_PORTAL_OPTIONS);
-  page += getMenuOut();
-  reportStatus(page);
-  page += getHTTPEnd();
-
-  HTTPSend(page);
-  if(_preloadwifiscan) WiFi_scanNetworks(_scancachetime,true); // preload wifiscan throttled, async
-  // @todo buggy, captive portals make a query on every page load, causing this to run every time in addition to the real page load
-  // I dont understand why, when you are already in the captive portal, I guess they want to know that its still up and not done or gone
-  // if we can detect these and ignore them that would be great, since they come from the captive portal redirect maybe there is a refferer
-}
-
-/**
- * HTTPD CALLBACK Wifi config page handler
- */
-void WiFiManager::handleWifi(boolean scan) {
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_VERBOSE,F("<- HTTP Wifi"));
-  #endif
-  if (!handleRequest()) return;
-  String page = getHTTPHead(FPSTR(S_titlewifi), FPSTR(C_wifi)); // @token titlewifi
-  page.reserve(4096);
-  if (scan) {
-    #ifdef WM_DEBUG_LEVEL
-    // DEBUG_WM(WM_DEBUG_DEV,"refresh flag:",server->hasArg(F("refresh")));
-    #endif
-    WiFi_scanNetworks(server->hasArg(F("refresh")),false); //wifiscan, force if arg refresh
-    page += getScanItemOut();
-  }
-  String pitem = "";
-
-  pitem = FPSTR(HTTP_FORM_START);
-  pitem.replace(FPSTR(T_v), F("wifisave")); // set form action
-  page += pitem;
-  page += getCSRFInput();
-
-  pitem = FPSTR(HTTP_FORM_WIFI);
-  pitem.replace(FPSTR(T_v), WiFi_SSID());
-
-  if(_showPassword){
-    pitem.replace(FPSTR(T_p), WiFi_psk());
-  }
-  else if(WiFi_psk() != ""){
-    pitem.replace(FPSTR(T_p),FPSTR(S_passph));    
-  }
-  else {
-    pitem.replace(FPSTR(T_p),"");    
-  }
-
-  page += pitem;
-
-  page += getStaticOut();
-  page += FPSTR(HTTP_FORM_WIFI_END);
-  if(_paramsInWifi && _paramsCount>0){
-    page += FPSTR(HTTP_FORM_PARAM_HEAD);
-    page += getParamOut();
-  }
-  page += FPSTR(HTTP_FORM_END);
-  page += FPSTR(HTTP_SCAN_LINK);
-  if(_showBack) page += FPSTR(HTTP_BACKBTN);
-  reportStatus(page);
-  page += getHTTPEnd();
-
-  HTTPSend(page);
-
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_DEV,F("Sent config page"));
-  #endif
-}
-
-/**
- * HTTPD CALLBACK Wifi param page handler
- */
-void WiFiManager::handleParam(){
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_VERBOSE,F("<- HTTP Param"));
-  #endif
-  if (!handleRequest()) return;
-  String page = getHTTPHead(FPSTR(S_titleparam), FPSTR(C_param)); // @token titlewifi
-
-  String pitem = "";
-
-  pitem = FPSTR(HTTP_FORM_START);
-  pitem.replace(FPSTR(T_v), F("paramsave"));
-  page += pitem;
-  page += getCSRFInput();
-
-  page += getParamOut();
-  page += FPSTR(HTTP_FORM_END);
-  if(_showBack) page += FPSTR(HTTP_BACKBTN);
-  reportStatus(page);
-  page += getHTTPEnd();
-
-  HTTPSend(page);
-
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_DEV,F("Sent param page"));
-  #endif
-}
-
-
-String WiFiManager::getMenuOut(){
-  String page;  
-
-  for(auto menuId :_menuIds ){
-    if((String)_menutokens[menuId] == "param" && _paramsCount == 0) continue; // no params set, omit params from menu, @todo this may be undesired by someone, use only menu to force?
-    if((String)_menutokens[menuId] == "custom" && _customMenuHTML!=NULL){
-      page += _customMenuHTML;
-      continue;
-    }
-    page += HTTP_PORTAL_MENU[menuId];
-    delay(0);
-  }
-
-  return page;
 }
 
 // // is it possible in softap mode to detect aps without scanning
@@ -1596,931 +1357,7 @@ bool WiFiManager::WiFi_scanNetworks(bool force,bool async){
     return false;
 }
 
-String WiFiManager::getScanItemOut(){
-    String page;
-    page.reserve(2048);
-
-    if(!_numNetworks) WiFi_scanNetworks(); // scan in case this gets called before any scans
-
-    int n = _numNetworks;
-    if (n == 0) {
-      #ifdef WM_DEBUG_LEVEL
-      DEBUG_WM(F("No networks found"));
-      #endif
-      page += FPSTR(S_nonetworks); // @token nonetworks
-      page += F("<br/><br/>");
-    }
-    else {
-      #ifdef WM_DEBUG_LEVEL
-      DEBUG_WM(n,F("networks found"));
-      #endif
-      //sort networks
-      std::vector<int> indices(n);
-      for (int i = 0; i < n; i++) {
-        indices[i] = i;
-      }
-
-      // RSSI SORT
-      for (int i = 0; i < n; i++) {
-        for (int j = i + 1; j < n; j++) {
-          if (WiFi.RSSI(indices[j]) > WiFi.RSSI(indices[i])) {
-            std::swap(indices[i], indices[j]);
-          }
-        }
-      }
-
-      /* test std:sort
-        std::sort(indices, indices + n, [](const int & a, const int & b) -> bool
-        {
-        return WiFi.RSSI(a) > WiFi.RSSI(b);
-        });
-       */
-
-      // remove duplicates ( must be RSSI sorted )
-      if (_removeDuplicateAPs) {
-        String cssid;
-        for (int i = 0; i < n; i++) {
-          if (indices[i] == -1) continue;
-          cssid = WiFi.SSID(indices[i]);
-          for (int j = i + 1; j < n; j++) {
-            if (cssid == WiFi.SSID(indices[j])) {
-              #ifdef WM_DEBUG_LEVEL
-              DEBUG_WM(WM_DEBUG_VERBOSE,F("DUP AP:"),WiFi.SSID(indices[j]));
-              #endif
-              indices[j] = -1; // set dup aps to index -1
-            }
-          }
-        }
-      }
-
-      // token precheck, to speed up replacements on large ap lists
-      String HTTP_ITEM_STR = FPSTR(HTTP_ITEM);
-
-      // toggle icons with percentage
-      HTTP_ITEM_STR.replace("{qp}", FPSTR(HTTP_ITEM_QP));
-      HTTP_ITEM_STR.replace("{h}",_scanDispOptions ? "" : "h");
-      HTTP_ITEM_STR.replace("{qi}", FPSTR(HTTP_ITEM_QI));
-      HTTP_ITEM_STR.replace("{h}",_scanDispOptions ? "h" : "");
- 
-      // set token precheck flags
-      bool tok_r = HTTP_ITEM_STR.indexOf(FPSTR(T_r)) > 0;
-      bool tok_R = HTTP_ITEM_STR.indexOf(FPSTR(T_R)) > 0;
-      bool tok_e = HTTP_ITEM_STR.indexOf(FPSTR(T_e)) > 0;
-      bool tok_q = HTTP_ITEM_STR.indexOf(FPSTR(T_q)) > 0;
-      bool tok_i = HTTP_ITEM_STR.indexOf(FPSTR(T_i)) > 0;
-      
-      //display networks in page
-      for (int i = 0; i < n; i++) {
-        if (indices[i] == -1) continue; // skip dups
-
-        #ifdef WM_DEBUG_LEVEL
-        DEBUG_WM(WM_DEBUG_VERBOSE,F("AP: "),(String)WiFi.RSSI(indices[i]) + " " + (String)WiFi.SSID(indices[i]));
-        #endif
-
-        int rssiperc = getRSSIasQuality(WiFi.RSSI(indices[i]));
-        uint8_t enc_type = WiFi.encryptionType(indices[i]);
-
-        if (_minimumQuality == -1 || _minimumQuality < rssiperc) {
-          String item = HTTP_ITEM_STR;
-          if(WiFi.SSID(indices[i]) == ""){
-            // Serial.println(WiFi.BSSIDstr(indices[i]));
-            continue; // No idea why I am seeing these, lets just skip them for now
-          }
-          item.replace(FPSTR(T_V), htmlEntities(WiFi.SSID(indices[i]))); // ssid no encoding
-          item.replace(FPSTR(T_v), htmlEntities(WiFi.SSID(indices[i]),true)); // ssid no encoding
-          if(tok_e) item.replace(FPSTR(T_e), encryptionTypeStr(enc_type));
-          if(tok_r) item.replace(FPSTR(T_r), (String)rssiperc); // rssi percentage 0-100
-          if(tok_R) item.replace(FPSTR(T_R), (String)WiFi.RSSI(indices[i])); // rssi db
-          if(tok_q) item.replace(FPSTR(T_q), (String)int(round(map(rssiperc,0,100,1,4)))); //quality icon 1-4
-          if(tok_i){
-            if (enc_type != WM_WIFIOPEN) {
-              item.replace(FPSTR(T_i), F("l"));
-            } else {
-              item.replace(FPSTR(T_i), "");
-            }
-          }
-          #ifdef WM_DEBUG_LEVEL
-          DEBUG_WM(WM_DEBUG_DEV,item);
-          #endif
-          page += item;
-          delay(0);
-        } else {
-          #ifdef WM_DEBUG_LEVEL
-          DEBUG_WM(WM_DEBUG_VERBOSE,F("Skipping , does not meet _minimumQuality"));
-          #endif
-        }
-
-      }
-      page += FPSTR(HTTP_BR);
-    }
-
-    return page;
-}
-
-String WiFiManager::getIpForm(String id, String title, String value){
-    String item = FPSTR(HTTP_FORM_LABEL);
-    item += FPSTR(HTTP_FORM_PARAM);
-    item.replace(FPSTR(T_i), id);
-    item.replace(FPSTR(T_n), id);
-    item.replace(FPSTR(T_p), FPSTR(T_t));
-    // item.replace(FPSTR(T_p), default);
-    item.replace(FPSTR(T_t), title);
-    item.replace(FPSTR(T_l), F("15"));
-    item.replace(FPSTR(T_v), value);
-    item.replace(FPSTR(T_c), "");
-    return item;  
-}
-
-String WiFiManager::getStaticOut(){
-  String page;
-  if ((_staShowStaticFields || _sta_static_ip) && _staShowStaticFields>=0) {
-    #ifdef WM_DEBUG_LEVEL
-    DEBUG_WM(WM_DEBUG_DEV,F("_staShowStaticFields"));
-    #endif
-    page += FPSTR(HTTP_FORM_STATIC_HEAD);
-    // @todo how can we get these accurate settings from memory , wifi_get_ip_info does not seem to reveal if struct ip_info is static or not
-    page += getIpForm(FPSTR(S_ip),FPSTR(S_staticip),(_sta_static_ip ? _sta_static_ip.toString() : "")); // @token staticip
-    // WiFi.localIP().toString();
-    page += getIpForm(FPSTR(S_gw),FPSTR(S_staticgw),(_sta_static_gw ? _sta_static_gw.toString() : "")); // @token staticgw
-    // WiFi.gatewayIP().toString();
-    page += getIpForm(FPSTR(S_sn),FPSTR(S_subnet),(_sta_static_sn ? _sta_static_sn.toString() : "")); // @token subnet
-    // WiFi.subnetMask().toString();
-  }
-
-  if((_staShowDns || _sta_static_dns) && _staShowDns>=0){
-    page += getIpForm(FPSTR(S_dns),FPSTR(S_staticdns),(_sta_static_dns ? _sta_static_dns.toString() : "")); // @token dns
-  }
-
-  if(page!="") page += FPSTR(HTTP_BR); // @todo remove these, use css
-
-  return page;
-}
-
-String WiFiManager::getParamOut(){
-  String page;
-  page.reserve(_paramsCount * 200);
-
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_DEV,F("getParamOut"),_paramsCount);
-  #endif
-
-  if(_paramsCount > 0){
-
-    String HTTP_PARAM_temp = FPSTR(HTTP_FORM_LABEL);
-    HTTP_PARAM_temp += FPSTR(HTTP_FORM_PARAM);
-    bool tok_I = HTTP_PARAM_temp.indexOf(FPSTR(T_I)) > 0;
-    bool tok_i = HTTP_PARAM_temp.indexOf(FPSTR(T_i)) > 0;
-    bool tok_n = HTTP_PARAM_temp.indexOf(FPSTR(T_n)) > 0;
-    bool tok_p = HTTP_PARAM_temp.indexOf(FPSTR(T_p)) > 0;
-    bool tok_t = HTTP_PARAM_temp.indexOf(FPSTR(T_t)) > 0;
-    bool tok_l = HTTP_PARAM_temp.indexOf(FPSTR(T_l)) > 0;
-    bool tok_v = HTTP_PARAM_temp.indexOf(FPSTR(T_v)) > 0;
-    bool tok_c = HTTP_PARAM_temp.indexOf(FPSTR(T_c)) > 0;
-
-    char valLength[5];
-
-    for (int i = 0; i < _paramsCount; i++) {
-      //Serial.println((String)_params[i]->_length);
-      if (_params[i] == NULL || _params[i]->_length > 99999) {
-        // try to detect param scope issues, doesnt always catch but works ok
-        #ifdef WM_DEBUG_LEVEL
-        DEBUG_WM(WM_DEBUG_ERROR,F("[ERROR] WiFiManagerParameter is out of scope"));
-        #endif
-        return "";
-      }
-    }
-
-    // add the extra parameters to the form
-    for (int i = 0; i < _paramsCount; i++) {
-     // label before or after, @todo this could be done via floats or CSS and eliminated
-     String pitem;
-      switch (_params[i]->getLabelPlacement()) {
-        case WFM_LABEL_BEFORE:
-          pitem = FPSTR(HTTP_FORM_LABEL);
-          pitem += FPSTR(HTTP_FORM_PARAM);
-          break;
-        case WFM_LABEL_AFTER:
-          pitem = FPSTR(HTTP_FORM_PARAM);
-          pitem += FPSTR(HTTP_FORM_LABEL);
-          break;
-        default:
-          // WFM_NO_LABEL
-          pitem = FPSTR(HTTP_FORM_PARAM);
-          break;
-      }
-
-      // Input templating
-      // "<br/><input id='{i}' name='{n}' maxlength='{l}' value='{v}' {c}>";
-      // if no ID use customhtml for item, else generate from param string
-      if (_params[i]->getID() != NULL) {
-        if(tok_I)pitem.replace(FPSTR(T_I), (String)FPSTR(S_parampre)+(String)i); // T_I id number
-        if(tok_i)pitem.replace(FPSTR(T_i), _params[i]->getID()); // T_i id name
-        if(tok_n)pitem.replace(FPSTR(T_n), _params[i]->getID()); // T_n id name alias
-        if(tok_p)pitem.replace(FPSTR(T_p), FPSTR(T_t)); // T_p replace legacy placeholder token
-        if(tok_t)pitem.replace(FPSTR(T_t), htmlEntities(_params[i]->getLabel())); // T_t title/label
-        snprintf(valLength, 5, "%d", _params[i]->getValueLength());
-        if(tok_l)pitem.replace(FPSTR(T_l), valLength); // T_l value length
-        if(tok_v)pitem.replace(FPSTR(T_v), htmlEntities(_params[i]->getValue())); // T_v value
-        if(tok_c)pitem.replace(FPSTR(T_c), _params[i]->getCustomHTML()); // T_c meant for additional attributes, not html, but can stuff
-      } else {
-        pitem = _params[i]->getCustomHTML();
-      }
-
-      page += pitem;
-    }
-  }
-
-  return page;
-}
-
-void WiFiManager::handleWiFiStatus(){
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_VERBOSE,F("<- HTTP WiFi status "));
-  #endif
-  if (!handleRequest()) return;
-  String page;
-  // String page = "{\"result\":true,\"count\":1}";
-  #ifdef WM_JSTEST
-    page = FPSTR(HTTP_JS);
-  #endif
-  HTTPSend(page);
-}
-
-/** 
- * HTTPD CALLBACK save form and redirect to WLAN config page again
- */
-void WiFiManager::handleWifiSave() {
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_VERBOSE,F("<- HTTP WiFi save "));
-  DEBUG_WM(WM_DEBUG_DEV,F("Method:"),server->method() == HTTP_GET  ? (String)FPSTR(S_GET) : (String)FPSTR(S_POST));
-  #endif
-  if (!handleRequest()) return;
-
-  if (!validateCSRF()) {
-    server->send(403, FPSTR(HTTP_HEAD_CT2), F("Invalid CSRF token"));
-    return;
-  }
-
-  //SAVE/connect here
-  _ssid = server->arg(F("s"));
-  _pass = server->arg(F("p"));
-
-  if(_ssid == "" && _pass != ""){
-    _ssid = WiFi_SSID(true); // password change, placeholder ssid, @todo compare pass to old?, confirm ssid is clean
-    #ifdef WM_DEBUG_LEVEL
-    DEBUG_WM(WM_DEBUG_VERBOSE,F("Detected WiFi password change"));
-    #endif
-  }
-
-  #ifdef WM_DEBUG_LEVEL
-  String requestinfo = "SERVER_REQUEST\n----------------\n";
-  requestinfo += "URI: ";
-  requestinfo += server->uri();
-  requestinfo += "\nMethod: ";
-  requestinfo += (server->method() == HTTP_GET) ? "GET" : "POST";
-  requestinfo += "\nArguments: ";
-  requestinfo += server->args();
-  requestinfo += "\n";
-  for (uint8_t i = 0; i < server->args(); i++) {
-    String argName = server->argName(i);
-    String argValue = (argName == "p" || argName == "password") ? "***" : server->arg(i);
-    requestinfo += " " + argName + ": " + argValue + "\n";
-  }
-
-  DEBUG_WM(WM_DEBUG_MAX,requestinfo);
-  #endif
-
-  // set static ips from server args
-  if (server->arg(FPSTR(S_ip)) != "") {
-    //_sta_static_ip.fromString(server->arg(FPSTR(S_ip));
-    String ip = server->arg(FPSTR(S_ip));
-    optionalIPFromString(&_sta_static_ip, ip.c_str());
-    #ifdef WM_DEBUG_LEVEL
-    DEBUG_WM(WM_DEBUG_DEV,F("static ip:"),ip);
-    #endif
-  }
-  if (server->arg(FPSTR(S_gw)) != "") {
-    String gw = server->arg(FPSTR(S_gw));
-    optionalIPFromString(&_sta_static_gw, gw.c_str());
-    #ifdef WM_DEBUG_LEVEL
-    DEBUG_WM(WM_DEBUG_DEV,F("static gateway:"),gw);
-    #endif
-  }
-  if (server->arg(FPSTR(S_sn)) != "") {
-    String sn = server->arg(FPSTR(S_sn));
-    optionalIPFromString(&_sta_static_sn, sn.c_str());
-    #ifdef WM_DEBUG_LEVEL
-    DEBUG_WM(WM_DEBUG_DEV,F("static netmask:"),sn);
-    #endif
-  }
-  if (server->arg(FPSTR(S_dns)) != "") {
-    String dns = server->arg(FPSTR(S_dns));
-    optionalIPFromString(&_sta_static_dns, dns.c_str());
-    #ifdef WM_DEBUG_LEVEL
-    DEBUG_WM(WM_DEBUG_DEV,F("static DNS:"),dns);
-    #endif
-  }
-
-  if (_presavewificallback != NULL) {
-    _presavewificallback();  // @CALLBACK
-  }
-
-  // Credentials are only persisted after connectWifi() succeeds in processConfigPortal().
-
-  if(_paramsInWifi) doParamSave();
-
-  String page;
-
-  if(_ssid == ""){
-    page = getHTTPHead(FPSTR(S_titlewifisettings), FPSTR(C_wifi)); // @token titleparamsaved
-    page += FPSTR(HTTP_PARAMSAVED);
-  }
-  else {
-    page = getHTTPHead(FPSTR(S_titlewifisaved), FPSTR(C_wifi)); // @token titlewifisaved
-    page += FPSTR(HTTP_SAVED);
-  }
-
-  if(_showBack) page += FPSTR(HTTP_BACKBTN);
-  page += getHTTPEnd();
-
-  server->sendHeader(FPSTR(HTTP_HEAD_CORS), FPSTR(HTTP_HEAD_CORS_ALLOW_ALL)); // @HTTPHEAD send cors
-  HTTPSend(page);
-
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_DEV,F("Sent wifi save page"));
-  #endif
-
-  connect = true; //signal ready to connect/reset process in processConfigPortal
-}
-
-void WiFiManager::handleParamSave() {
-
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_VERBOSE,F("<- HTTP Param save "));
-  #endif
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_DEV,F("Method:"),server->method() == HTTP_GET  ? (String)FPSTR(S_GET) : (String)FPSTR(S_POST));
-  #endif
-  if (!handleRequest()) return;
-
-  if (!validateCSRF()) {
-    server->send(403, FPSTR(HTTP_HEAD_CT2), F("Invalid CSRF token"));
-    return;
-  }
-
-  doParamSave();
-
-  String page = getHTTPHead(FPSTR(S_titleparamsaved), FPSTR(C_param)); // @token titleparamsaved
-  page += FPSTR(HTTP_PARAMSAVED);
-  if(_showBack) page += FPSTR(HTTP_BACKBTN); 
-  page += getHTTPEnd();
-
-  HTTPSend(page);
-
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_DEV,F("Sent param save page"));
-  #endif
-}
-
-void WiFiManager::doParamSave(){
-   // @todo use new callback for before paramsaves, is this really needed?
-  if ( _presaveparamscallback != NULL) {
-    _presaveparamscallback();  // @CALLBACK
-  }
-
-  //parameters
-  if(_paramsCount > 0){
-    #ifdef WM_DEBUG_LEVEL
-    DEBUG_WM(WM_DEBUG_VERBOSE,F("Parameters"));
-    DEBUG_WM(WM_DEBUG_VERBOSE,FPSTR(D_HR));
-    #endif
-
-    for (int i = 0; i < _paramsCount; i++) {
-      if (_params[i] == NULL || _params[i]->_length > 99999) {
-        #ifdef WM_DEBUG_LEVEL
-        DEBUG_WM(WM_DEBUG_ERROR,F("[ERROR] WiFiManagerParameter is out of scope"));
-        #endif
-        break; // @todo might not be needed anymore
-      }
-      //read parameter from server
-      String name = (String)FPSTR(S_parampre)+(String)i;
-      String value;
-      if(server->hasArg(name)) {
-        value = server->arg(name);
-      } else {
-        value = server->arg(_params[i]->getID());
-      }
-
-      //store it in params array
-      value.toCharArray(_params[i]->_value, _params[i]->_length+1); // length+1 null terminated
-      if (_storageReady) {
-        _storage.saveParam(_params[i]->getID(), value);
-      }
-      #ifdef WM_DEBUG_LEVEL
-      DEBUG_WM(WM_DEBUG_VERBOSE,(String)_params[i]->getID() + ":",value);
-      #endif
-    }
-    #ifdef WM_DEBUG_LEVEL
-    DEBUG_WM(WM_DEBUG_VERBOSE,FPSTR(D_HR));
-    #endif
-  }
-
-   if ( _saveparamscallback != NULL) {
-    _saveparamscallback();  // @CALLBACK
-  }
-   
-}
-
-/** 
- * HTTPD CALLBACK info page
- */
-void WiFiManager::handleInfo() {
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_VERBOSE,F("<- HTTP Info"));
-  #endif
-  if (!handleRequest()) return;
-  String page = getHTTPHead(FPSTR(S_titleinfo), FPSTR(C_info)); // @token titleinfo
-  page.reserve(4096);
-  reportStatus(page);
-
-  uint16_t infos = 0;
-
-  //@todo convert to enum or refactor to strings
-  //@todo wrap in build flag to remove all info code for memory saving
-  // add esp_chip_info ?
-  infos = 27;
-  String infoids[] = {
-    F("esphead"),
-    F("uptime"),
-    F("chipid"),
-    F("chiprev"),
-    F("idesize"),
-    F("flashsize"),
-    F("cpufreq"),
-    F("freeheap"),
-    F("memsketch"),
-    F("memsmeter"),
-    F("lastreset"),
-    F("temp"),
-    F("wifihead"),
-    F("conx"),
-    F("stassid"),
-    F("staip"),
-    F("stagw"),
-    F("stasub"),
-    F("dnss"),
-    F("host"),
-    F("stamac"),
-    F("apssid"),
-    F("wifiaphead"),
-    F("apip"),
-    F("apmac"),
-    F("aphost"),
-    F("apbssid")
-  };
-
-  for(size_t i=0; i<infos;i++){
-    if(infoids[i] != NULL) page += getInfoData(infoids[i]);
-  }
-  page += F("</dl>");
-
-  page += F("<h3>About</h3><hr><dl>");
-  page += getInfoData("aboutver");
-  page += getInfoData("aboutarduinover");
-  page += getInfoData("aboutidfver");
-  page += getInfoData("aboutdate");
-  page += F("</dl>");
-
-  if(_showInfoUpdate){
-    page += HTTP_PORTAL_MENU[8];
-    page += HTTP_PORTAL_MENU[9];
-  }
-  if(_showInfoErase) page += FPSTR(HTTP_ERASEBTN);
-  if(_showBack) page += FPSTR(HTTP_BACKBTN);
-  page += FPSTR(HTTP_HELP);
-  page += getHTTPEnd();
-
-  HTTPSend(page);
-
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_DEV,F("Sent info page"));
-  #endif
-}
-
-String WiFiManager::getInfoData(String id){
-
-  String p;
-  if(id==F("esphead")){
-    p = FPSTR(HTTP_INFO_esphead);
-    #ifdef ESP32
-      p.replace(FPSTR(T_1), (String)ESP.getChipModel());
-    #endif
-  }
-  else if(id==F("wifihead")){
-    p = FPSTR(HTTP_INFO_wifihead);
-    p.replace(FPSTR(T_1),getModeString(WiFi.getMode()));
-  }
-  else if(id==F("uptime")){
-    // subject to rollover!
-    p = FPSTR(HTTP_INFO_uptime);
-    p.replace(FPSTR(T_1),(String)(millis() / 1000 / 60));
-    p.replace(FPSTR(T_2),(String)((millis() / 1000) % 60));
-  }
-  else if(id==F("chipid")){
-    p = FPSTR(HTTP_INFO_chipid);
-    p.replace(FPSTR(T_1),String(WIFI_getChipId(),HEX));
-  }
-  #ifdef ESP32
-  else if(id==F("chiprev")){
-      p = FPSTR(HTTP_INFO_chiprev);
-      String rev = (String)ESP.getChipRevision();
-      #ifdef _SOC_EFUSE_REG_H_
-        String revb = (String)(REG_READ(EFUSE_BLK0_RDATA3_REG) >> (EFUSE_RD_CHIP_VER_RESERVE_S)&&EFUSE_RD_CHIP_VER_RESERVE_V);
-        p.replace(FPSTR(T_1),rev+"<br/>"+revb);
-      #else
-        p.replace(FPSTR(T_1),rev);
-      #endif
-  }
-  #endif
-  else if(id==F("idesize")){
-    p = FPSTR(HTTP_INFO_idesize);
-    p.replace(FPSTR(T_1),(String)ESP.getFlashChipSize());
-  }
-  else if(id==F("flashsize")){
-    p = FPSTR(HTTP_INFO_psrsize);
-    p.replace(FPSTR(T_1),(String)ESP.getPsramSize());
-  }
-  else if(id==F("cpufreq")){
-    p = FPSTR(HTTP_INFO_cpufreq);
-    p.replace(FPSTR(T_1),(String)ESP.getCpuFreqMHz());
-  }
-  else if(id==F("freeheap")){
-    p = FPSTR(HTTP_INFO_freeheap);
-    p.replace(FPSTR(T_1),(String)ESP.getFreeHeap());
-  }
-  else if(id==F("memsketch")){
-    p = FPSTR(HTTP_INFO_memsketch);
-    p.replace(FPSTR(T_1),(String)(ESP.getSketchSize()));
-    p.replace(FPSTR(T_2),(String)(ESP.getSketchSize()+ESP.getFreeSketchSpace()));
-  }
-  else if(id==F("memsmeter")){
-    p = FPSTR(HTTP_INFO_memsmeter);
-    p.replace(FPSTR(T_1),(String)(ESP.getSketchSize()));
-    p.replace(FPSTR(T_2),(String)(ESP.getSketchSize()+ESP.getFreeSketchSpace()));
-  }
-  else if(id==F("lastreset")){
-    #if defined(ESP32) && defined(_ROM_RTC_H_)
-      p = FPSTR(HTTP_INFO_lastreset);
-      for(int i=0;i<2;i++){
-        int reason = rtc_get_reset_reason(i);
-        String tok = (String)T_ss+(String)(i+1)+(String)T_es;
-        switch (reason)
-        {
-          //@todo move to array
-          case 1  : p.replace(tok,F("Vbat power on reset"));break;
-          case 3  : p.replace(tok,F("Software reset digital core"));break;
-          case 4  : p.replace(tok,F("Legacy watch dog reset digital core"));break;
-          case 5  : p.replace(tok,F("Deep Sleep reset digital core"));break;
-          case 6  : p.replace(tok,F("Reset by SLC module, reset digital core"));break;
-          case 7  : p.replace(tok,F("Timer Group0 Watch dog reset digital core"));break;
-          case 8  : p.replace(tok,F("Timer Group1 Watch dog reset digital core"));break;
-          case 9  : p.replace(tok,F("RTC Watch dog Reset digital core"));break;
-          case 10 : p.replace(tok,F("Instrusion tested to reset CPU"));break;
-          case 11 : p.replace(tok,F("Time Group reset CPU"));break;
-          case 12 : p.replace(tok,F("Software reset CPU"));break;
-          case 13 : p.replace(tok,F("RTC Watch dog Reset CPU"));break;
-          case 14 : p.replace(tok,F("for APP CPU, reseted by PRO CPU"));break;
-          case 15 : p.replace(tok,F("Reset when the vdd voltage is not stable"));break;
-          case 16 : p.replace(tok,F("RTC Watch dog reset digital core and rtc module"));break;
-          default : p.replace(tok,F("NO_MEAN"));
-        }
-      }
-    #endif
-  }
-  else if(id==F("apip")){
-    p = FPSTR(HTTP_INFO_apip);
-    p.replace(FPSTR(T_1),WiFi.softAPIP().toString());
-  }
-  else if(id==F("apmac")){
-    p = FPSTR(HTTP_INFO_apmac);
-    p.replace(FPSTR(T_1),(String)WiFi.softAPmacAddress());
-  }
-  #ifdef ESP32
-  else if(id==F("aphost")){
-      p = FPSTR(HTTP_INFO_aphost);
-      p.replace(FPSTR(T_1),WiFi.softAPgetHostname());
-  }
-  #endif
-  else if(id==F("apssid")){
-    p = FPSTR(HTTP_INFO_apssid);
-    wifi_config_t conf;
-    esp_wifi_get_config(WIFI_IF_AP, &conf);
-    p.replace(FPSTR(T_1), htmlEntities(String(reinterpret_cast<char*>(conf.ap.ssid))));
-  }
-  else if(id==F("apbssid")){
-    p = FPSTR(HTTP_INFO_apbssid);
-    p.replace(FPSTR(T_1),(String)WiFi.BSSIDstr());
-  }
-  // softAPgetHostname // esp32
-  // softAPSubnetCIDR
-  // softAPNetworkID
-  // softAPBroadcastIP
-
-  else if(id==F("stassid")){
-    p = FPSTR(HTTP_INFO_stassid);
-    p.replace(FPSTR(T_1),htmlEntities((String)WiFi_SSID()));
-  }
-  else if(id==F("staip")){
-    p = FPSTR(HTTP_INFO_staip);
-    p.replace(FPSTR(T_1),WiFi.localIP().toString());
-  }
-  else if(id==F("stagw")){
-    p = FPSTR(HTTP_INFO_stagw);
-    p.replace(FPSTR(T_1),WiFi.gatewayIP().toString());
-  }
-  else if(id==F("stasub")){
-    p = FPSTR(HTTP_INFO_stasub);
-    p.replace(FPSTR(T_1),WiFi.subnetMask().toString());
-  }
-  else if(id==F("dnss")){
-    p = FPSTR(HTTP_INFO_dnss);
-    p.replace(FPSTR(T_1),WiFi.dnsIP().toString());
-  }
-  else if(id==F("host")){
-    p = FPSTR(HTTP_INFO_host);
-    p.replace(FPSTR(T_1),WiFi.getHostname());
-  }
-  else if(id==F("stamac")){
-    p = FPSTR(HTTP_INFO_stamac);
-    p.replace(FPSTR(T_1),WiFi.macAddress());
-  }
-  else if(id==F("conx")){
-    p = FPSTR(HTTP_INFO_conx);
-    p.replace(FPSTR(T_1),WiFi.isConnected() ? FPSTR(S_y) : FPSTR(S_n));
-  }
-  #if defined(ESP32) && !defined(WM_NOTEMP)
-  else if(id==F("temp")){
-    // temperature is not calibrated, varying large offsets are present, use for relative temp changes only
-    p = FPSTR(HTTP_INFO_temp);
-    p.replace(FPSTR(T_1),(String)temperatureRead());
-    p.replace(FPSTR(T_2),(String)((temperatureRead()+32)*1.8f));
-  }
-  // else if(id==F("hall")){ 
-  //   p = FPSTR(HTTP_INFO_hall);
-  //   p.replace(FPSTR(T_1),(String)hallRead()); // hall sensor reads can cause issues with adcs
-  // }
-  #endif
-  else if(id==F("aboutver")){
-    p = FPSTR(HTTP_INFO_aboutver);
-    p.replace(FPSTR(T_1),FPSTR(WM_VERSION_STR));
-  }
-  else if(id==F("aboutarduinover")){
-    #ifdef VER_ARDUINO_STR
-    p = FPSTR(HTTP_INFO_aboutarduino);
-    p.replace(FPSTR(T_1),String(VER_ARDUINO_STR));
-    #endif
-  }
-  // else if(id==F("aboutidfver")){
-  //   #ifdef VER_IDF_STR
-  //   p = FPSTR(HTTP_INFO_aboutidf);
-  //   p.replace(FPSTR(T_1),String(VER_IDF_STR));
-  //   #endif
-  // }
-  else if(id==F("aboutsdkver")){
-    p = FPSTR(HTTP_INFO_sdkver);
-    #ifdef ESP32
-      p.replace(FPSTR(T_1),(String)esp_get_idf_version());
-      // p.replace(FPSTR(T_1),(String)system_get_sdk_version()); // deprecated
-    #else
-    p.replace(FPSTR(T_1),(String)system_get_sdk_version());
-    #endif
-  }
-  else if(id==F("aboutdate")){
-    p = FPSTR(HTTP_INFO_aboutdate);
-    p.replace(FPSTR(T_1),String(__DATE__ " " __TIME__));
-  }
-  return p;
-}
-
-/** 
- * HTTPD CALLBACK exit, closes configportal if blocking, if non blocking undefined
- */
-void WiFiManager::handleExit() {
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_VERBOSE,F("<- HTTP Exit"));
-  #endif
-  if (!handleRequest()) return;
-  String page = getHTTPHead(FPSTR(S_titleexit), FPSTR(C_exit)); // @token titleexit
-  page += FPSTR(S_exiting); // @token exiting
-  page += getHTTPEnd();
-  // ('Logout', 401, {'WWW-Authenticate': 'Basic realm="Login required"'})
-  server->sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate")); // @HTTPHEAD send cache
-  HTTPSend(page);
-  delay(2000);
-  abort = true;
-}
-
-/** 
- * HTTPD CALLBACK reset page
- */
-void WiFiManager::handleReset() {
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_VERBOSE,F("<- HTTP Reset"));
-  #endif
-  if (!handleRequest()) return;
-  String page = getHTTPHead(FPSTR(S_titlereset), FPSTR(C_restart)); //@token titlereset
-  page += FPSTR(S_resetting); //@token resetting
-  page += getHTTPEnd();
-
-  HTTPSend(page);
-
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(F("RESETTING ESP"));
-  #endif
-  delay(1000);
-  reboot();
-}
-
-/** 
- * HTTPD CALLBACK erase page
- */
-
-// void WiFiManager::handleErase() {
-//   handleErase(false);
-// }
-void WiFiManager::handleErase(boolean opt) {
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_NOTIFY,F("<- HTTP Erase"));
-  #endif
-  if (!handleRequest()) return;
-  String page = getHTTPHead(FPSTR(S_titleerase), FPSTR(C_erase)); // @token titleerase
-
-  bool ret = erase(opt);
-  if (_storageReady) {
-    ret = _storage.clearAll() && ret;
-  }
-
-  if(ret) page += FPSTR(S_resetting); // @token resetting
-  else {
-    page += FPSTR(S_error); // @token erroroccur
-    #ifdef WM_DEBUG_LEVEL
-    DEBUG_WM(WM_DEBUG_ERROR,F("[ERROR] WiFi EraseConfig failed"));
-    #endif
-  }
-
-  page += getHTTPEnd();
-  HTTPSend(page);
-
-  if(ret){
-    delay(2000);
-    #ifdef WM_DEBUG_LEVEL
-  	DEBUG_WM(F("RESETTING ESP"));
-    #endif
-  	reboot();
-  }	
-}
-
-/** 
- * HTTPD CALLBACK 404
- */
-void WiFiManager::handleNotFound() {
-  if (captivePortal()) return; // If captive portal redirect instead of displaying the page
-  if (!handleRequest()) return;
-  String message = FPSTR(S_notfound); // @token notfound
-
-  bool verbose404 = false; // show info in 404 body, uri,method, args
-  if(verbose404){
-    message += FPSTR(S_uri); // @token uri
-    message += server->uri();
-    message += FPSTR(S_method); // @token method
-    message += ( server->method() == HTTP_GET ) ? FPSTR(S_GET) : FPSTR(S_POST);
-    message += FPSTR(S_args); // @token args
-    message += server->args();
-    message += F("\n");
-
-    for ( uint8_t i = 0; i < server->args(); i++ ) {
-      message += " " + server->argName ( i ) + ": " + server->arg ( i ) + "\n";
-    }
-  }
-  server->sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate")); // @HTTPHEAD send cache
-  server->sendHeader(F("Pragma"), F("no-cache"));
-  server->sendHeader(F("Expires"), F("-1"));
-  server->send ( 404, FPSTR(HTTP_HEAD_CT2), message );
-}
-
-/**
- * HTTPD redirector
- * Redirect to captive portal if we got a request for another domain. 
- * Return true in that case so the page handler do not try to handle the request again. 
- */
-boolean WiFiManager::captivePortal() {
-  
-  if(!_enableCaptivePortal || !configPortalActive) return false; // skip redirections if cp not enabled or not in ap mode
-  
-  String serverLoc =  toStringIp(server->client().localIP());
-
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_DEV,"-> " + server->hostHeader());
-  DEBUG_WM(WM_DEBUG_DEV,"serverLoc " + serverLoc);
-  #endif
-
-  // fallback for ipv6 bug
-  if(serverLoc == "0.0.0.0"){
-    if ((WiFi.status()) != WL_CONNECTED)
-      serverLoc = toStringIp(WiFi.softAPIP());
-    else
-      serverLoc = toStringIp(WiFi.localIP());
-  }
-  
-  if(_httpPort != 80) serverLoc += ":" + (String)_httpPort; // add port if not default
-  bool doredirect = serverLoc != server->hostHeader(); // redirect if hostheader not server ip, prevent redirect loops
-  
-  if (doredirect) {
-    #ifdef WM_DEBUG_LEVEL
-    DEBUG_WM(WM_DEBUG_VERBOSE,F("<- Request redirected to captive portal"));
-    DEBUG_WM(WM_DEBUG_DEV,"serverLoc " + serverLoc);
-    #endif
-    String portal = String(F("http://")) + serverLoc + "/";
-    server->sendHeader(F("Cache-Control"), F("no-cache, no-store, must-revalidate"));
-    server->sendHeader(F("Pragma"), F("no-cache"));
-    server->sendHeader(F("Expires"), F("-1"));
-    server->sendHeader(F("Connection"), F("close"));
-    server->sendHeader(F("Location"), portal, true); // @HTTPHEAD send redirect
-    String body = F("<!doctype html><html><head><meta http-equiv=\"refresh\" content=\"0;url=");
-    body += portal;
-    body += F("\"></head><body>Redirecting to <a href=\"");
-    body += portal;
-    body += F("\">captive portal</a>...</body></html>");
-    server->send(302, FPSTR(HTTP_HEAD_CT), body);
-    return true;
-  }
-  return false;
-}
-
-void WiFiManager::stopCaptivePortal(){
-  _enableCaptivePortal= false;
-  // @todo maybe disable configportaltimeout(optional), or just provide callback for user
-}
-
-// HTTPD CALLBACK, handle close,  stop captive portal, if not enabled undefined
-void WiFiManager::handleClose(){
-  DEBUG_WM(WM_DEBUG_VERBOSE,F("Disabling Captive Portal"));
-  stopCaptivePortal();
-  #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_VERBOSE,F("<- HTTP close"));
-  #endif
-  if (!handleRequest()) return;
-  String page = getHTTPHead(FPSTR(S_titleclose), FPSTR(C_close)); // @token titleclose
-  page += FPSTR(S_closing); // @token closing
-  page += getHTTPEnd();
-  HTTPSend(page);
-}
-
-void WiFiManager::reportStatus(String &page){
-  // updateConxResult(WiFi.status()); // @todo: this defeats the purpose of last result, update elsewhere or add logic here
-  DEBUG_WM(WM_DEBUG_DEV,F("[WIFI] reportStatus prev:"),getWLStatusString(_lastconxresult));
-  DEBUG_WM(WM_DEBUG_DEV,F("[WIFI] reportStatus current:"),getWLStatusString(WiFi.status()));
-  String str;
-  if (WiFi_SSID() != ""){
-    if (WiFi.status()==WL_CONNECTED){
-      str = FPSTR(HTTP_STATUS_ON);
-      str.replace(FPSTR(T_i),WiFi.localIP().toString());
-      str.replace(FPSTR(T_v),htmlEntities(WiFi_SSID()));
-    }
-    else {
-      str = FPSTR(HTTP_STATUS_OFF);
-      str.replace(FPSTR(T_v),htmlEntities(WiFi_SSID()));
-      if(_lastconxresult == WL_STATION_WRONG_PASSWORD){
-        // wrong password
-        str.replace(FPSTR(T_c),"D"); // class
-        str.replace(FPSTR(T_r),FPSTR(HTTP_STATUS_OFFPW));
-      }
-      else if(_lastconxresult == WL_NO_SSID_AVAIL){
-        // connect failed, or ap not found
-        str.replace(FPSTR(T_c),"D");
-        str.replace(FPSTR(T_r),FPSTR(HTTP_STATUS_OFFNOAP));
-      }
-      else if(_lastconxresult == WL_CONNECT_FAILED){
-        // connect failed
-        str.replace(FPSTR(T_c),"D");
-        str.replace(FPSTR(T_r),FPSTR(HTTP_STATUS_OFFFAIL));
-      }
-      else if(_lastconxresult == WL_CONNECTION_LOST){
-        // connect failed, MOST likely 4WAY_HANDSHAKE_TIMEOUT/incorrect password, state is ambiguous however
-        str.replace(FPSTR(T_c),"D");
-        str.replace(FPSTR(T_r),FPSTR(HTTP_STATUS_OFFFAIL));
-      }
-      else{
-        str.replace(FPSTR(T_c),"");
-        str.replace(FPSTR(T_r),"");
-      } 
-    }
-  }
-  else {
-    str = FPSTR(HTTP_STATUS_NONE);
-  }
-  page += str;
-}
+// HTTP page handlers and HTML builders live in WiFiManagerHTTP.cpp.
 
 // PUBLIC
 
@@ -3304,7 +2141,7 @@ void WiFiManager::setClass(String str){
  * @param bool enable, enable dark mode via invert class
  */
 void WiFiManager::setDarkMode(bool enable){
-  _bodyClass = enable ? "invert" : "";
+  _bodyClass = enable ? "invert" : "light";
 }
 
 /**
@@ -3329,28 +2166,26 @@ void WiFiManager::setOTAAuthRequired(bool required) {
   _otaRequireAuth = required;
 }
 
+void WiFiManager::setOTAEnabled(bool enable) {
+  _otaEnabled = enable;
+  _showInfoUpdate = enable;
+}
+
+bool WiFiManager::getOTAEnabled() const {
+  return _otaEnabled;
+}
+
 void WiFiManager::setOTASHA256(const char *hex) {
   _otaExpectedSha256 = hex ? String(hex) : String();
 }
 
-String WiFiManager::getCSRFInput() {
-  if (_csrfToken == "") return "";
-  return "<input type='hidden' name='csrf' value='" + _csrfToken + "'>";
+void WiFiManager::setLogCallback(wm_log_handler_t handler) {
+  _logCallback = handler;
 }
 
-bool WiFiManager::validateCSRF() {
-  if (_csrfToken == "") return true;
-  return server->arg(F("csrf")) == _csrfToken;
+void WiFiManager::setUseEspLog(bool enable) {
+  _useEspLog = enable;
 }
-
-void WiFiManager::generateCSRFToken() {
-  char buf[24];
-  snprintf(buf, sizeof(buf), "%08lx%08lx",
-           (unsigned long)random(0x7FFFFFFF),
-           (unsigned long)millis());
-  _csrfToken = String(buf);
-}
-
 
 bool WiFiManager::preloadWiFi(String ssid, String pass){
   _defaultssid = ssid;
@@ -3360,64 +2195,77 @@ bool WiFiManager::preloadWiFi(String ssid, String pass){
 
 // HELPERS
 
-/**
- * getWiFiSSID
- * @since $dev
- * @param bool persistent
- * @return String
- */
 String WiFiManager::getWiFiSSID(bool persistent){
   return WiFi_SSID(persistent);
 }
 
-/**
- * getWiFiPass
- * @since $dev
- * @param bool persistent
- * @return String
- */
 String WiFiManager::getWiFiPass(bool persistent){
   return WiFi_psk(persistent);
-} 
-
-// DEBUG
-// @todo fix DEBUG_WM(0,0);
-template <typename Generic>
-void WiFiManager::DEBUG_WM(Generic text) {
-  DEBUG_WM(WM_DEBUG_NOTIFY,text,"");
 }
 
-template <typename Generic>
-void WiFiManager::DEBUG_WM(wm_debuglevel_t level,Generic text) {
-  if(_debugLevel >= level) DEBUG_WM(level,text,"");
-}
+// Abstracted log sink: routes to custom callback, ESP-IDF esp_log, or Print& stream.
+// Override writeLog() in a subclass or register setLogCallback() to intercept logs
+// (e.g. for ESP32-S2 USB-CDC, WebSerial, ring buffers, or remote syslog).
+void WiFiManager::writeLog(wm_debuglevel_t level, const char *tag, const char *message) {
+  if (_logCallback) {
+    _logCallback(level, tag, message);
+    return;
+  }
 
-template <typename Generic, typename Genericb>
-void WiFiManager::DEBUG_WM(Generic text,Genericb textb) {
-  DEBUG_WM(WM_DEBUG_NOTIFY,text,textb);
-}
-
-template <typename Generic, typename Genericb>
-void WiFiManager::DEBUG_WM(wm_debuglevel_t level,Generic text,Genericb textb) {
-  if(!_debug || _debugLevel < level) return;
-
-  if(_debugLevel >= WM_DEBUG_MAX){
-    multi_heap_info_t info;
-    heap_caps_get_info(&info, MALLOC_CAP_INTERNAL);
-    uint32_t free = info.total_free_bytes;
-    uint16_t max  = info.largest_free_block;
-    uint8_t frag = 100 - (max * 100) / free;
-    _debugPort.printf("[MEM] free: %5u | max: %5u | frag: %3u%% \n", free, max, frag);
+  if (_useEspLog) {
+    switch (level) {
+      case WM_DEBUG_ERROR:
+        ESP_LOGE(tag, "%s", message);
+        break;
+      case WM_DEBUG_NOTIFY:
+        ESP_LOGI(tag, "%s", message);
+        break;
+      case WM_DEBUG_VERBOSE:
+      case WM_DEBUG_DEV:
+        ESP_LOGD(tag, "%s", message);
+        break;
+      default:
+        ESP_LOGV(tag, "%s", message);
+        break;
+    }
+    return;
   }
 
   _debugPort.print(_debugPrefix);
-  if(_debugLevel >= debugLvlShow) _debugPort.print("["+(String)level+"] ");
-  _debugPort.print(text);
-  if(textb){
-    _debugPort.print(" ");
-    _debugPort.print(textb);
+  if (_debugLevel >= debugLvlShow) {
+    _debugPort.print("[");
+    _debugPort.print(static_cast<int>(level));
+    _debugPort.print("] ");
   }
-  _debugPort.println();
+  _debugPort.println(message);
+}
+
+void WiFiManager::logMessage(wm_debuglevel_t level, const String &text, const String &textb) {
+  if (!_debug || _debugLevel < level) return;
+
+  if (_debugLevel >= WM_DEBUG_MAX) {
+    multi_heap_info_t info;
+    heap_caps_get_info(&info, MALLOC_CAP_INTERNAL);
+    uint32_t freeBytes = info.total_free_bytes;
+    uint32_t maxBlock  = info.largest_free_block;
+    uint8_t frag = freeBytes > 0 ? static_cast<uint8_t>(100 - (maxBlock * 100) / freeBytes) : 0;
+    char memBuf[64];
+    snprintf(memBuf, sizeof(memBuf), "[MEM] free: %5lu | max: %5lu | frag: %3u%%",
+             static_cast<unsigned long>(freeBytes),
+             static_cast<unsigned long>(maxBlock), frag);
+    writeLog(WM_DEBUG_MAX, "wm", memBuf);
+  }
+
+  if (textb.length() > 0) {
+    String combined;
+    combined.reserve(text.length() + textb.length() + 1);
+    combined += text;
+    combined += ' ';
+    combined += textb;
+    writeLog(level, "wm", combined.c_str());
+  } else {
+    writeLog(level, "wm", text.c_str());
+  }
 }
 
 /**
@@ -3534,14 +2382,10 @@ String WiFiManager::htmlEntities(String str, bool whitespace) {
   str.replace("&","&amp;");
   str.replace("<","&lt;");
   str.replace(">","&gt;");
+  str.replace("\"","&quot;");
   str.replace("'","&#39;");
   if(whitespace) str.replace(" ","&#160;");
-  // str.replace("-","&ndash;");
-  // str.replace("\"","&quot;");
-  // str.replace("/": "&#x2F;");
-  // str.replace("`": "&#x60;");
-  // str.replace("=": "&#x3D;");
-return str;
+  return str;
 }
 
 /**
@@ -3562,10 +2406,10 @@ String WiFiManager::getWLStatusString(){
 }
 
 String WiFiManager::encryptionTypeStr(uint8_t authmode) {
-#ifdef WM_DEBUG_LEVEL
-  // DEBUG_WM("enc_tye: ",authmode);
-  #endif
-  return AUTH_MODE_NAMES[authmode];
+  if (authmode < AUTH_MODE_NAMES_COUNT) {
+    return AUTH_MODE_NAMES[authmode];
+  }
+  return FPSTR(S_NA);
 }
 
 String WiFiManager::getModeString(uint8_t mode){
@@ -3720,254 +2564,58 @@ String WiFiManager::WiFi_psk(bool persistent) const {
     return String(reinterpret_cast<char*>(conf.sta.password));
 }
 
-void WiFiManager::WiFiEvent(WiFiEvent_t event,arduino_event_info_t info){
-    if(!_hasBegun){
-      #ifdef WM_DEBUG_LEVEL
-        // DEBUG_WM(WM_DEBUG_VERBOSE,"[ERROR] WiFiEvent, not ready");
-      #endif
-      // Serial.println(F("\n[EVENT] WiFiEvent logging (wm debug not available)"));
-      // Serial.print(F("[EVENT] ID: "));
-      // Serial.println(event);
-      return;
+void WiFiManager::WiFiEvent(WiFiEvent_t event, arduino_event_info_t info) {
+  if (!_hasBegun) {
+    return;
+  }
+  if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+    _lastconxresulttmp.store(WL_CONNECTED);
+    if (_wifiEventGroup) {
+      xEventGroupSetBits(_wifiEventGroup, WM_EVT_STA_CONNECTED);
+    }
+  } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    #ifdef WM_DEBUG_LEVEL
+    DEBUG_WM(WM_DEBUG_VERBOSE, F("[EVENT] WIFI_REASON: "), info.wifi_sta_disconnected.reason);
+    #endif
+    if (info.wifi_sta_disconnected.reason == WIFI_REASON_AUTH_EXPIRE ||
+        info.wifi_sta_disconnected.reason == WIFI_REASON_AUTH_FAIL) {
+      _lastconxresulttmp.store(7); // WL_STATION_WRONG_PASSWORD
+    } else {
+      _lastconxresulttmp.store(WiFi.status());
+    }
+    if (_wifiEventGroup) {
+      xEventGroupSetBits(_wifiEventGroup, WM_EVT_STA_DISCONNECTED);
     }
     #ifdef WM_DEBUG_LEVEL
-    // DEBUG_WM(WM_DEBUG_VERBOSE,"[EVENT]",event);
+    if (info.wifi_sta_disconnected.reason == WIFI_REASON_NO_AP_FOUND) {
+      DEBUG_WM(WM_DEBUG_VERBOSE, F("[EVENT] WIFI_REASON: NO_AP_FOUND"));
+    }
+    if (info.wifi_sta_disconnected.reason == WIFI_REASON_ASSOC_FAIL) {
+      if (_aggresiveReconn && _connectRetries < 4) _connectRetries = 4;
+      DEBUG_WM(WM_DEBUG_VERBOSE, F("[EVENT] WIFI_REASON: AUTH FAIL"));
+    }
     #endif
-    if(event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED){
-    #ifdef WM_DEBUG_LEVEL
-      DEBUG_WM(WM_DEBUG_VERBOSE,F("[EVENT] WIFI_REASON: "),info.wifi_sta_disconnected.reason);
-      #endif
-      if(info.wifi_sta_disconnected.reason == WIFI_REASON_AUTH_EXPIRE || info.wifi_sta_disconnected.reason == WIFI_REASON_AUTH_FAIL){
-        _lastconxresulttmp = 7; // hack in wrong password internally, sdk emit WIFI_REASON_AUTH_EXPIRE on some routers on auth_fail
-      } else _lastconxresulttmp = WiFi.status();
-      #ifdef WM_DEBUG_LEVEL
-      if(info.wifi_sta_disconnected.reason == WIFI_REASON_NO_AP_FOUND) DEBUG_WM(WM_DEBUG_VERBOSE,F("[EVENT] WIFI_REASON: NO_AP_FOUND"));
-      if(info.wifi_sta_disconnected.reason == WIFI_REASON_ASSOC_FAIL){
-        if(_aggresiveReconn && _connectRetries<4) _connectRetries=4;
-        DEBUG_WM(WM_DEBUG_VERBOSE,F("[EVENT] WIFI_REASON: AUTH FAIL"));
-      }  
-      #endif
-      #ifdef esp32autoreconnect
-      #ifdef WM_DEBUG_LEVEL
-        DEBUG_WM(WM_DEBUG_VERBOSE,F("[Event] SYSTEM_EVENT_STA_DISCONNECTED, reconnecting"));
-        #endif
-        WiFi.reconnect();
-      #endif
-  }
-  else if(event == ARDUINO_EVENT_WIFI_SCAN_DONE && _asyncScan){
-    uint16_t scans = WiFi.scanComplete();
-    WiFi_scanComplete(scans);
+  } else if (event == ARDUINO_EVENT_WIFI_SCAN_DONE) {
+    if (_wifiEventGroup) {
+      xEventGroupSetBits(_wifiEventGroup, WM_EVT_SCAN_DONE);
+    }
+    if (_asyncScan) {
+      int16_t scans = WiFi.scanComplete();
+      if (scans >= 0) {
+        WiFi_scanComplete(scans);
+      }
+    }
   }
 }
 
-void WiFiManager::WiFi_autoReconnect(){
-  // @todo move to seperate method, used for event listener now
+void WiFiManager::WiFi_autoReconnect() {
   #ifdef WM_DEBUG_LEVEL
-  DEBUG_WM(WM_DEBUG_VERBOSE,F("ESP32 event handler enabled"));
+  DEBUG_WM(WM_DEBUG_VERBOSE, F("ESP32 event handler enabled"));
   #endif
   using namespace std::placeholders;
-  if(wm_event_id == 0) wm_event_id = WiFi.onEvent(std::bind(&WiFiManager::WiFiEvent,this,_1,_2));
-}
-
-// Called when /update is requested
-void WiFiManager::handleUpdate() {
-  #ifdef WM_DEBUG_LEVEL
-	DEBUG_WM(WM_DEBUG_VERBOSE,F("<- Handle update"));
-  #endif
-	if (!handleRequest()) return;
-	if (_otaRequireAuth && !_authEnabled) {
-		server->send(403, FPSTR(HTTP_HEAD_CT2), F("OTA requires authentication. Call setAuth() first."));
-		return;
-	}
-	if (captivePortal()) return; // If captive portal redirect instead of displaying the page
-	String page = getHTTPHead(_title, FPSTR(C_update)); // @token options
-	String str = FPSTR(HTTP_ROOT_MAIN);
-  str.replace(FPSTR(T_t), _title);
-	str.replace(FPSTR(T_v), configPortalActive ? _apName : (getWiFiHostname() + " - " + WiFi.localIP().toString())); // use ip if ap is not active for heading
-	page += str;
-
-	String updateForm = FPSTR(HTTP_UPDATE);
-	updateForm.replace("<input type='file'", getCSRFInput() + "<input type='file'");
-	page += updateForm;
-	page += getHTTPEnd();
-
-	HTTPSend(page);
-
-}
-
-// upload via /u POST
-void WiFiManager::handleUpdating(){
-  // @todo
-  // cannot upload files in captive portal, file select is not allowed, show message with link or hide
-  // add upload status to webpage somehow
-  // abort upload if error detected ?
-  // [x] supress cp timeout on upload, so it doesnt keep uploading?
-  // add progress handler for debugging
-  // combine route handlers into one callback and use argument or post checking instead of mutiple functions maybe, if POST process else server upload page?
-  // [x] add upload checking, do we need too check file?
-  // convert output to debugger if not moving to example
-	
-  // if (captivePortal()) return; // If captive portal redirect instead of displaying the page
-  bool error = false;
-  unsigned long _configPortalTimeoutSAV = _configPortalTimeout; // store cp timeout
-  _configPortalTimeout = 0; // disable timeout
-
-  // handler for the file upload, get's the sketch bytes, and writes
-	// them through the Update object
-	HTTPUpload& upload = server->upload();
-
-  // UPLOAD START
- if (upload.status == UPLOAD_FILE_START) {
-   // if(_debug) Serial.setDebugOutput(true);
-    _otaRejected = false;
-    if (_otaRequireAuth && !_authEnabled) {
-      DEBUG_WM(WM_DEBUG_ERROR, F("[OTA] rejected: authentication required"));
-      _otaRejected = true;
-      error = true;
-      _configPortalTimeout = _configPortalTimeoutSAV;
-      return;
-    }
-    if (!validateCSRF()) {
-      DEBUG_WM(WM_DEBUG_ERROR, F("[OTA] rejected: invalid CSRF token"));
-      _otaRejected = true;
-      error = true;
-      _configPortalTimeout = _configPortalTimeoutSAV;
-      return;
-    }
-    if (_otaExpectedSha256 != "") {
-      mbedtls_sha256_init(&_otaSha256);
-      mbedtls_sha256_starts(&_otaSha256, 0);
-      _otaSha256Active = true;
-    }
-    uint32_t maxSketchSpace;
-    
-    // Use new callback for before OTA update
-    if (_preotaupdatecallback != NULL) {
-      _preotaupdatecallback();  // @CALLBACK
-    }
-    maxSketchSpace = UPDATE_SIZE_UNKNOWN;
-
-    #ifdef WM_DEBUG_LEVEL
-    DEBUG_WM(WM_DEBUG_VERBOSE,"[OTA] Update file: ", upload.filename.c_str());
-    #endif
-
-    // Update.onProgress(THandlerFunction_Progress fn);
-    // Update.onProgress([](unsigned int progress, unsigned int total) {
-    //       Serial.printf("Progress: %u%%\r", (progress / (total / 100)));
-    // });
-
-  	if (!Update.begin(maxSketchSpace)) { // start with max available size
-  	     #ifdef WM_DEBUG_LEVEL
-  	     DEBUG_WM(WM_DEBUG_ERROR,F("[ERROR] OTA Update ERROR"), Update.getError());
-  	     #endif
-  	     error = true;
-  	     if (_otaSha256Active) {
-  	       mbedtls_sha256_free(&_otaSha256);
-  	       _otaSha256Active = false;
-  	     }
-  	     Update.end(); // Not sure the best way to abort, I think client will keep sending..
-  	}
-	}
-  // UPLOAD WRITE
-  else if (upload.status == UPLOAD_FILE_WRITE) {
-  // Serial.print(".");
-    if (_otaSha256Active) {
-      mbedtls_sha256_update(&_otaSha256, upload.buf, upload.currentSize);
-    }
-  if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
-      #ifdef WM_DEBUG_LEVEL
-      DEBUG_WM(WM_DEBUG_ERROR,F("[ERROR] OTA Update WRITE ERROR"), Update.getError());
-			//Update.printError(Serial); // write failure
-      #endif
-      error = true;
-		}
-	}
-  // UPLOAD FILE END
-  else if (upload.status == UPLOAD_FILE_END) {
-    if (_otaSha256Active) {
-      unsigned char hash[32];
-      mbedtls_sha256_finish(&_otaSha256, hash);
-      mbedtls_sha256_free(&_otaSha256);
-      _otaSha256Active = false;
-      String actual;
-      for (int i = 0; i < 32; i++) {
-        char hex[3];
-        snprintf(hex, sizeof(hex), "%02x", hash[i]);
-        actual += hex;
-      }
-      if (!actual.equalsIgnoreCase(_otaExpectedSha256)) {
-        DEBUG_WM(WM_DEBUG_ERROR, F("[OTA] SHA-256 mismatch"));
-        Update.abort();
-        error = true;
-        _otaRejected = true;
-        _configPortalTimeout = _configPortalTimeoutSAV;
-        return;
-      }
-    }
-  if (Update.end(true)) { // true to set the size to the current progress
-      #ifdef WM_DEBUG_LEVEL
-      DEBUG_WM(WM_DEBUG_VERBOSE,F("\n\n[OTA] OTA FILE END bytes: "), upload.totalSize);
-			// Serial.printf("Updated: %u bytes\r\nRebooting...\r\n", upload.totalSize);
-      #endif
-		}
-    else {
-			// Update.printError(Serial);
-      error = true;
-		}
-	}
-  // UPLOAD ABORT
-  else if (upload.status == UPLOAD_FILE_ABORTED) {
-    if (_otaSha256Active) {
-      mbedtls_sha256_free(&_otaSha256);
-      _otaSha256Active = false;
-    }
-  Update.end();
-  DEBUG_WM(F("[OTA] Update was aborted"));
-    error = true;
+  if (wm_event_id == 0) {
+    wm_event_id = WiFi.onEvent(std::bind(&WiFiManager::WiFiEvent, this, _1, _2));
   }
-  if(error) _configPortalTimeout = _configPortalTimeoutSAV;
-	delay(0);
-}
-
-// upload and ota done, show status
-void WiFiManager::handleUpdateDone() {
-	DEBUG_WM(WM_DEBUG_VERBOSE, F("<- Handle update done"));
-	if (!handleRequest()) return;
-	// if (captivePortal()) return; // If captive portal redirect instead of displaying the page
-
-	String page = getHTTPHead(FPSTR(S_options), FPSTR(C_update)); // @token options
-	String str  = FPSTR(HTTP_ROOT_MAIN);
-  str.replace(FPSTR(T_t),_title);
-	str.replace(FPSTR(T_v), configPortalActive ? _apName : WiFi.localIP().toString()); // use ip if ap is not active for heading
-	page += str;
-
-	if (_otaRejected) {
-		page += FPSTR(HTTP_UPDATE_FAIL);
-		page += F("OTA rejected: authentication or CSRF validation failed.");
-		DEBUG_WM(F("[OTA] update rejected"));
-	}
-	else if (Update.hasError()) {
-		page += FPSTR(HTTP_UPDATE_FAIL);
-	   #ifdef ESP32
-	   page += "OTA Error: " + (String)Update.errorString();
-	   #else
-	   page += "OTA Error: " + (String)Update.getError();
-	   #endif
-		DEBUG_WM(F("[OTA] update failed"));
-	}
-	else {
-		page += FPSTR(HTTP_UPDATE_SUCCESS);
-		DEBUG_WM(F("[OTA] update ok"));
-	}
-	page += getHTTPEnd();
-
-	HTTPSend(page);
-
-	delay(1000); // send page
-	if (!_otaRejected && !Update.hasError()) {
-		ESP.restart();
-	}
-	_otaRejected = false;
 }
 
 #endif

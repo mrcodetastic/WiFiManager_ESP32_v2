@@ -1,4 +1,4 @@
-name: Compile Library
+name: Compile Library & Host Tests
 
 on:
   push:
@@ -13,6 +13,13 @@ on:
       - 'examples/**'
 
 jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run native NVS host unit tests
+        run: make -C tests test
+
   build:
     runs-on: ubuntu-latest
     strategy:
@@ -20,6 +27,11 @@ jobs:
       matrix:
         core:
           - "esp32:esp32@3.1.0"
+        fqbn:
+          - "esp32:esp32:esp32"
+          - "esp32:esp32:esp32s3"
+          - "esp32:esp32:esp32c3"
+          - "esp32:esp32:esp32c6"
 
     steps:
       - uses: actions/checkout@v4
@@ -34,8 +46,8 @@ jobs:
           arduino-cli core update-index
           arduino-cli core install ${{ matrix.core }}
 
-      - name: Compile library
+      - name: Compile library (${{ matrix.fqbn }})
         run: |
           mkdir -p build
           printf '#include <Arduino.h>\n#include <WiFiManager.h>\nvoid setup() {}\nvoid loop() {}\n' > build/main.ino
-          arduino-cli compile --fqbn esp32:esp32:esp32 --library . build
+          arduino-cli compile --fqbn ${{ matrix.fqbn }} --library . build

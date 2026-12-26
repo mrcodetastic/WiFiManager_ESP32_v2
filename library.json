@@ -1,8 +1,8 @@
 {
   "name": "WiFiManager_ESP32",
-  "version": "3.0.0",
-  "keywords": "wifi,wi-fi,esp32,espressif32,arduino,preferences,nvs,captive-portal",
-  "description": "WiFi configuration manager with web configuration portal for ESP32 chips, using ESP-IDF Preferences for persistence",
+  "version": "3.1.0",
+  "keywords": "wifi,wi-fi,esp32,espressif32,arduino,esp-idf,nvs,captive-portal",
+  "description": "WiFi configuration manager with web configuration portal for ESP32 chips, using native ESP-IDF NVS persistence",
   "authors":
   [
     {

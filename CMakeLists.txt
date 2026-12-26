@@ -1,10 +1,21 @@
-cmake_minimum_required(VERSION 3.16)
-
 idf_component_register(
-                       SRCS "WiFiManager.cpp" "WiFiManagerStorage.cpp"
-                       INCLUDE_DIRS "."
-                       REQUIRES arduino
-                       PRIV_REQUIRES nvs_flash esp_wifi esp_netif mbedtls
+    SRCS
+        "WiFiManager.cpp"
+        "WiFiManagerHTTP.cpp"
+        "WiFiManagerOTA.cpp"
+        "WiFiManagerStorage.cpp"
+    INCLUDE_DIRS "."
+    REQUIRES
+        arduino
+        nvs_flash
+        esp_wifi
+        esp_netif
+        esp_event
+        esp_timer
+        esp_system
+    PRIV_REQUIRES
+        log
+        lwip
+        mbedtls
+        app_update
 )
-
-project(WiFiManager)

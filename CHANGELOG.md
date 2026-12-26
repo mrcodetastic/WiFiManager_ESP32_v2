@@ -1,5 +1,26 @@
 # Changelog
 
+## 3.1.0
+
+### Added
+
+- Native ESP-IDF `nvs_flash` / `nvs.h` persistence in `WiFiManagerStorage` (zero `Preferences` dependency, explicit `nvs_commit()`, `esp_err_t` reporting, compatible with ESP-IDF NVS Encryption).
+- RFC 8910 DHCP Option 114 Captive-Portal URI advertisement on SoftAP (`configureSoftAPCaptivePortalURI()`).
+- Cacheable static portal assets (`/style.css`, `/app.js`) served directly from flash (`PROGMEM`), plus `/scan.json` async JSON scan endpoint.
+- Native ESP-IDF `esp_log.h` logging (`ESP_LOGE`/`I`/`D`/`V` under tag `"wm"`) when using the default constructor.
+- Expanded `Kconfig` options (NVS namespace, max saved networks, HTTP port, `esp_log` toggle, DHCP Option 114 toggle, `WM_NOHELP`, and language choice).
+- Host-side unit test suite (`tests/`) with an in-memory ESP-IDF NVS mock and multi-target CI matrix (`esp32`, `esp32s3`, `esp32c3`, `esp32c6`).
+
+### Changed
+
+- Modularized the monolithic `WiFiManager.cpp` into `WiFiManager.cpp`, `WiFiManagerHTTP.cpp`, `WiFiManagerOTA.cpp`, and `WiFiManagerStorage.cpp`.
+- Replaced blocking `delay()` calls in portal save, exit, reset, erase, and OTA completion paths with non-blocking `esp_timer_get_time()` deferred transitions.
+- Replaced `delay(100)` polling in `waitForConnectResult()` with FreeRTOS `EventGroupHandle_t` (`xEventGroupWaitBits`) and replaced static `_lastconxresulttmp` with an instance-scoped `std::atomic<uint8_t>`.
+- Upgraded CSRF token generation to hardware TRNG (`esp_fill_random()`, 128-bit entropy) with constant-time token and OTA SHA-256 comparison.
+- Deduplicated saved SSIDs in `WiFiManagerStorage::addNetwork()` so updating an existing network password updates in-place instead of consuming extra ring-buffer slots.
+- Removed the remaining `WiFi.persistent(false)` call and invalid `project(WiFiManager)` directive in `CMakeLists.txt`.
+- Upgraded Captive Portal UI/UX: automatic OS dark mode (`body.auto`), CSS vector signal bars + SVG lock icons, active AP selection highlight, POST loading spinners, live XHR OTA upload progress bar, `← Back` navigation on subpages, POST + CSRF protection on `/erase`, and fixed Info page reset reason (`esp_reset_reason()`), ESP-IDF version, °C→°F conversion, and WPA3/OWE auth mode names.
+
 ## 3.0.0
 
 ### Breaking changes
